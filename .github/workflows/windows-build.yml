@@ -17,7 +17,6 @@ jobs:
             framework: net461
           - project: winxp-vista
             framework: net40
-            referenceRoot: 'C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -39,10 +38,10 @@ jobs:
           Write-Host "SDK: $(dotnet --version)"
           Get-ChildItem "C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
       - name: Build application
-        run: msbuild "${{ matrix.project }}/src/UninstallerTool/UninstallerTool.csproj" /restore /p:Configuration=Release /nologo /v:m ${{ matrix.referenceRoot && format('/p:TargetFrameworkRootPath="{0}"', matrix.referenceRoot) || '' }}
+        run: msbuild "${{ matrix.project }}/src/UninstallerTool/UninstallerTool.csproj" /restore /p:Configuration=Release /nologo /v:m
         working-directory: C-Sharp
       - name: Build tests
-        run: msbuild "${{ matrix.project }}/tests/UninstallerTool.Tests/UninstallerTool.Tests.csproj" /restore /p:Configuration=Release /nologo /v:m ${{ matrix.referenceRoot && format('/p:TargetFrameworkRootPath="{0}"', matrix.referenceRoot) || '' }}
+        run: msbuild "${{ matrix.project }}/tests/UninstallerTool.Tests/UninstallerTool.Tests.csproj" /restore /p:Configuration=Release /nologo /v:m
         working-directory: C-Sharp
 
       - name: Run functional tests
