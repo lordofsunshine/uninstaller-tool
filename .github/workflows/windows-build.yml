@@ -32,8 +32,13 @@ jobs:
             if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
           }
           Write-Host "legacy package cache cleared"
+      - name: Diagnostics
+        shell: pwsh
+        run: |
+          Write-Host "SDK: $(dotnet --version)"
+          Get-ChildItem "C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
       - name: Build application
-        run: msbuild "${{ matrix.project }}/src/UninstallerTool/UninstallerTool.csproj" /restore /p:Configuration=Release /nologo /v:m
+        run: msbuild "${{ matrix.project }}/src/UninstallerTool/UninstallerTool.csproj" /restore /p:Configuration=Release /nologo /v:${{ matrix.project == 'winxp-vista' && 'd' || 'm' }}
         working-directory: C-Sharp
       - name: Build tests
         run: msbuild "${{ matrix.project }}/tests/UninstallerTool.Tests/UninstallerTool.Tests.csproj" /restore /p:Configuration=Release /nologo /v:m
