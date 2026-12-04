@@ -22,6 +22,7 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
+      - uses: microsoft/setup-msbuild@v2
       - name: Build application
         run: msbuild "${{ matrix.project }}/src/UninstallerTool/UninstallerTool.csproj" /restore /p:Configuration=Release /nologo /v:m
         working-directory: C-Sharp
