@@ -30,24 +30,28 @@ namespace UninstallerTool.Core
             public string Path { get; }
         }
 
-        public static readonly UninstallBase[] UninstallBases =
+        public static readonly UninstallBase[] UninstallBases = BuildUninstallBases();
+
+        private static UninstallBase[] BuildUninstallBases()
         {
-            new UninstallBase(
-                RegistryHive.LocalMachine,
-                RegistryView.Registry64,
-                "HKEY_LOCAL_MACHINE",
-                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
-            new UninstallBase(
-                RegistryHive.LocalMachine,
-                RegistryView.Registry64,
-                "HKEY_LOCAL_MACHINE",
-                @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
-            new UninstallBase(
-                RegistryHive.CurrentUser,
-                RegistryView.Default,
-                "HKEY_CURRENT_USER",
-                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall")
-        };
+            const string uninstallPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+            if (!Environment.Is64BitOperatingSystem)
+            {
+                return new[]
+                {
+                    new UninstallBase(RegistryHive.LocalMachine, RegistryView.Default, "HKEY_LOCAL_MACHINE", uninstallPath),
+                    new UninstallBase(RegistryHive.CurrentUser, RegistryView.Default, "HKEY_CURRENT_USER", uninstallPath)
+                };
+            }
+
+            return new[]
+            {
+                new UninstallBase(RegistryHive.LocalMachine, RegistryView.Registry64, "HKEY_LOCAL_MACHINE", uninstallPath),
+                new UninstallBase(RegistryHive.LocalMachine, RegistryView.Registry32, "HKEY_LOCAL_MACHINE", uninstallPath),
+                new UninstallBase(RegistryHive.CurrentUser, RegistryView.Registry64, "HKEY_CURRENT_USER", uninstallPath),
+                new UninstallBase(RegistryHive.CurrentUser, RegistryView.Registry32, "HKEY_CURRENT_USER", uninstallPath)
+            };
+        }
 
         public static IReadOnlyList<ProgramEntry> ScanInstalledPrograms()
         {
@@ -115,11 +119,57 @@ namespace UninstallerTool.Core
                 catch (System.Security.SecurityException)
                 {
                 }
+                catch (ArgumentException)
+                {
+                }
             }
 
             return programs.Values
                 .OrderBy(item => item.Name, StringComparer.OrdinalIgnoreCase)
                 .ToList();
+        }
+
+
+        public static bool IsProgramRegistered(ProgramEntry program)
+        {
+            if (program == null || string.IsNullOrWhiteSpace(program.RegistrySubkey))
+            {
+                return false;
+            }
+
+            var hive = string.Equals(program.RegistryHive, "HKEY_CURRENT_USER", StringComparison.OrdinalIgnoreCase)
+                ? RegistryHive.CurrentUser
+                : RegistryHive.LocalMachine;
+            var view = RegistryView.Default;
+            if (string.Equals(program.RegistryViewName, "Registry32", StringComparison.OrdinalIgnoreCase))
+            {
+                view = RegistryView.Registry32;
+            }
+            else if (string.Equals(program.RegistryViewName, "Registry64", StringComparison.OrdinalIgnoreCase))
+            {
+                view = RegistryView.Registry64;
+            }
+
+            try
+            {
+                using (var baseKey = RegistryKey.OpenBaseKey(hive, view))
+                using (var key = baseKey.OpenSubKey(program.RegistrySubkey))
+                {
+                    return key != null;
+                }
+            }
+            catch (IOException)
+            {
+                return true;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return true;
+            }
+            catch (System.Security.SecurityException)
+            {
+                return true;
+            }
         }
 
         private static ProgramEntry ReadProgram(RegistryKey key, UninstallBase root, string subKeyName)
@@ -134,7 +184,8 @@ namespace UninstallerTool.Core
             var quiet = ReadString(key, "QuietUninstallString");
             var command = uninstall.Length > 0 ? uninstall : quiet;
 
-            if (name.Length == 0 || command.Length == 0 || ReadSystemComponent(key))
+            if (name.Length == 0 || command.Length == 0 || ReadSystemComponent(key) || ReadNoRemove(key) ||
+                ReadString(key, "ParentKeyName").Length > 0 || ReadString(key, "ReleaseType").Length > 0)
             {
                 return null;
             }
@@ -159,6 +210,7 @@ namespace UninstallerTool.Core
                 Icon = Environment.ExpandEnvironmentVariables(icon),
                 Source = ProgramSource.Registry,
                 RegistryHive = root.HiveName,
+                RegistryViewName = root.View.ToString(),
                 RegistrySubkey = root.Path + "\\" + subKeyName
             };
         }
@@ -223,8 +275,24 @@ namespace UninstallerTool.Core
 
         private static bool ReadSystemComponent(RegistryKey key)
         {
-            var value = ReadString(key, "SystemComponent");
-            return value == "1";
+            return ReadString(key, "SystemComponent") == "1";
+        }
+
+        private static bool ReadNoRemove(RegistryKey key)
+        {
+            try
+            {
+                var value = key.GetValue("NoRemove");
+                return value != null && Convert.ToInt32(value, CultureInfo.InvariantCulture) != 0;
+            }
+            catch (Exception exception) when (exception is IOException ||
+                                             exception is UnauthorizedAccessException ||
+                                             exception is System.Security.SecurityException ||
+                                             exception is FormatException ||
+                                             exception is InvalidCastException)
+            {
+                return true;
+            }
         }
 
         private static string IconDirectory(string displayIcon)

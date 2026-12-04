@@ -12,17 +12,18 @@ namespace UninstallerTool.Core
 {
     internal sealed class UninstallRunner
     {
-        private const double SilentTimeoutSeconds = 300;
-        private const double SettleSeconds = 4;
-        private const double StatsSeconds = 1.5;
+        private const int SilentTimeoutSeconds = 600;
+        private const int InteractiveTimeoutSeconds = 1800;
         private const int PollMilliseconds = 250;
+        private const int CancellationGraceSeconds = 5;
+        private const int MsiRetryCount = 3;
 
         private sealed class ExecutionOutcome
         {
             public int? ExitCode;
-
             public bool StillRunning;
-
+            public bool TimedOut;
+            public bool Cancelled;
             public string Message = string.Empty;
         }
 
@@ -34,9 +35,13 @@ namespace UninstallerTool.Core
             CancellationToken token)
         {
             var summary = new UninstallSummary();
-            var total = programs.Count;
+            var total = programs == null ? 0 : programs.Count;
+            if (total == 0)
+            {
+                return summary;
+            }
 
-            for (var index = 0; index < programs.Count; index++)
+            for (var index = 0; index < total; index++)
             {
                 if (token.IsCancellationRequested)
                 {
@@ -50,7 +55,7 @@ namespace UninstallerTool.Core
                     Total = total,
                     ProgramKey = program.Key,
                     Status = ProgramStatus.Running,
-                    Message = "Uninstalling " + program.Name + "\u2026"
+                    Message = "Uninstalling " + program.Name + "…"
                 });
 
                 UninstallResult outcome;
@@ -60,9 +65,15 @@ namespace UninstallerTool.Core
                         ? await RunStoreAsync(program, token).ConfigureAwait(false)
                         : await RunClassicAsync(program, silent, progress, stats, token).ConfigureAwait(false);
                 }
-                catch (TimeoutException)
+                catch (OperationCanceledException)
                 {
-                    outcome = Failure("Uninstall timed out for " + program.Name);
+                    outcome = Failure("Uninstall cancelled. The running installer was not force-terminated.");
+                    outcome.Cancelled = true;
+                }
+                catch (TimeoutException exception)
+                {
+                    outcome = Failure(exception.Message);
+                    outcome.TimedOut = true;
                 }
                 catch (FileNotFoundException exception)
                 {
@@ -87,7 +98,11 @@ namespace UninstallerTool.Core
                 if (token.IsCancellationRequested)
                 {
                     outcome.Success = false;
-                    outcome.Message = "Uninstall cancelled for " + program.Name;
+                    outcome.Cancelled = true;
+                    if (outcome.Message.Length == 0)
+                    {
+                        outcome.Message = "Uninstall cancelled. The running installer was not force-terminated.";
+                    }
                 }
 
                 outcome.ProgramKey = program.Key;
@@ -106,26 +121,31 @@ namespace UninstallerTool.Core
                         summary.Uninstalled.Add(program);
                         if (outcome.Message.Length == 0)
                         {
-                            outcome.Message = program.Name + " was uninstalled";
+                            outcome.Message = outcome.AlreadyAbsent
+                                ? program.Name + " was already uninstalled"
+                                : program.Name + " was uninstalled";
                         }
                     }
                     else if (outcome.Message.Length == 0)
                     {
-                        outcome.Message = "The uninstaller is still finishing in the background";
+                        outcome.Message = "The uninstaller is still running; removal has not been confirmed";
                     }
                 }
                 else if (outcome.Message.Length == 0)
                 {
                     outcome.Message = outcome.ExitCode.HasValue
-                        ? "Uninstaller for " + program.Name + " exited with code " + outcome.ExitCode.Value
+                        ? UninstallCommands.ExitCodeDescription(
+                            program.IsStoreApp ? null : UninstallCommands.BuildUninstallCommand(program, false),
+                            outcome.ExitCode.Value)
                         : "Could not uninstall " + program.Name;
                 }
 
                 Log.Info(string.Format(
-                    "{0}: success={1} code={2} message={3}",
+                    "{0}: success={1} code={2} running={3} message={4}",
                     program.Name,
                     outcome.Success,
                     outcome.ExitCode,
+                    outcome.StillRunning,
                     outcome.Message));
 
                 progress?.Report(new UninstallProgress
@@ -150,47 +170,90 @@ namespace UninstallerTool.Core
             IProgress<string> stats,
             CancellationToken token)
         {
-            var quiet = silent ? program.QuietUninstallString : string.Empty;
-            var arguments = UninstallCommands.BuildUninstallCommand(
-                quiet.Length > 0 ? quiet : program.UninstallString,
-                silent);
-
-            if (arguments.Count == 0 || !UninstallCommands.CommandExists(arguments))
+            var installerType = UninstallCommands.DetectInstallerType(program);
+            var arguments = UninstallCommands.BuildUninstallCommand(program, silent);
+            if (arguments.Count == 0)
             {
-                throw new FileNotFoundException("The uninstall command was not found for " + program.Name);
+                var detail = installerType == InstallerType.Unknown
+                    ? "The installer type is unknown and no verified silent command is available. Disable Silent mode to run the original command."
+                    : "This installer type has no verified silent command. Disable Silent mode to run the original command.";
+                return Failure(detail);
             }
 
-            var timeout = silent ? TimeSpan.FromSeconds(SilentTimeoutSeconds) : (TimeSpan?)null;
-            var outcome = await ExecuteAsync(arguments, timeout, stats, token).ConfigureAwait(false);
-            if (!outcome.ExitCode.HasValue)
+            if (!UninstallCommands.CommandExists(arguments))
             {
-                return new UninstallResult { StillRunning = outcome.StillRunning, Message = outcome.Message };
+                throw new FileNotFoundException("The uninstall executable was not found at its registered path for " + program.Name);
             }
 
-            var code = outcome.ExitCode.Value;
-            var success = UninstallCommands.ExitCodeSucceeded(arguments, code) || UninstallCommands.IsRebootCode(code);
+            var timeout = TimeSpan.FromSeconds(silent ? SilentTimeoutSeconds : InteractiveTimeoutSeconds);
+            var attempt = 0;
+            ExecutionOutcome execution;
 
-            if (!success && silent && !token.IsCancellationRequested)
+            while (true)
             {
-                progress?.Report(new UninstallProgress
+                execution = await ExecuteAsync(arguments, timeout, stats, token, silent).ConfigureAwait(false);
+                if (!UninstallCommands.IsMsiBusy(arguments, execution.ExitCode ?? int.MinValue) ||
+                    attempt >= MsiRetryCount || token.IsCancellationRequested || execution.StillRunning)
                 {
-                    Done = 0,
-                    Total = 0,
-                    ProgramKey = program.Key,
-                    Status = ProgramStatus.Running,
-                    Message = "Silent mode failed for " + program.Name + "; opening the uninstaller\u2026"
-                });
-
-                var fallback = UninstallCommands.BuildUninstallCommand(program.UninstallString, false);
-                if (fallback.Count > 0 && UninstallCommands.CommandExists(fallback))
-                {
-                    var second = await ExecuteAsync(fallback, null, stats, token).ConfigureAwait(false);
-                    code = second.ExitCode ?? 0;
-                    success = second.ExitCode.HasValue &&
-                              (UninstallCommands.ExitCodeSucceeded(fallback, code) || UninstallCommands.IsRebootCode(code));
-                    outcome.StillRunning = second.StillRunning;
-                    outcome.Message = second.Message;
+                    break;
                 }
+
+                attempt++;
+                var retryDelay = TimeSpan.FromSeconds(attempt * 5);
+                Log.Warn("Windows Installer is busy; retry " + attempt + " of " + MsiRetryCount + " after " + retryDelay.TotalSeconds + " seconds");
+                await Task.Delay(retryDelay, token).ConfigureAwait(false);
+            }
+
+            if (!execution.ExitCode.HasValue)
+            {
+                return new UninstallResult
+                {
+                    Success = false,
+                    StillRunning = execution.StillRunning,
+                    TimedOut = execution.TimedOut,
+                    Cancelled = execution.Cancelled,
+                    Message = execution.Message
+                };
+            }
+
+            var code = execution.ExitCode.Value;
+            var alreadyAbsent = UninstallCommands.IsAlreadyUninstalled(arguments, code);
+            var success = UninstallCommands.ExitCodeSucceeded(arguments, code) || UninstallCommands.IsRebootCode(code);
+            var message = execution.Message;
+
+            if (UninstallCommands.IsCancellationCode(arguments, code))
+            {
+                success = false;
+                message = UninstallCommands.ExitCodeDescription(arguments, code);
+            }
+            else if (!success)
+            {
+                message = UninstallCommands.ExitCodeDescription(arguments, code);
+            }
+
+            if (success && !alreadyAbsent && !execution.StillRunning && program.RegistrySubkey.Length > 0)
+            {
+                await Task.Delay(750).ConfigureAwait(false);
+                var remains = await Task.Run(() => RegistryScanner.IsProgramRegistered(program)).ConfigureAwait(false);
+                if (remains)
+                {
+                    success = false;
+                    message = "The uninstaller returned success, but its uninstall registry entry is still present. Removal is not confirmed.";
+                }
+            }
+
+            if (execution.TimedOut || execution.Cancelled || execution.StillRunning)
+            {
+                success = false;
+                if (!string.IsNullOrWhiteSpace(execution.Message))
+                {
+                    message = execution.Message;
+                }
+            }
+
+            if (alreadyAbsent && !execution.TimedOut && !execution.Cancelled && !execution.StillRunning)
+            {
+                message = "The product was already uninstalled";
             }
 
             return new UninstallResult
@@ -198,176 +261,167 @@ namespace UninstallerTool.Core
                 Success = success,
                 ExitCode = code,
                 RebootRequired = UninstallCommands.IsRebootCode(code),
-                StillRunning = outcome.StillRunning,
-                Message = outcome.Message
+                StillRunning = execution.StillRunning,
+                AlreadyAbsent = alreadyAbsent,
+                TimedOut = execution.TimedOut,
+                Cancelled = execution.Cancelled,
+                Message = message
             };
         }
 
         private async Task<UninstallResult> RunStoreAsync(ProgramEntry program, CancellationToken token)
         {
-            if (program.PackageFullName.Length == 0)
+            if (!StoreApps.IsValidPackageFullName(program.PackageFullName))
             {
-                return Failure("The Store package identifier is missing");
+                return Failure("The Store package identifier is invalid");
             }
 
             var script = StoreApps.BuildRemovalScript(program.PackageFullName);
             var result = await PowerShellRunner
-                .RunAsync(script, TimeSpan.FromSeconds(SilentTimeoutSeconds))
+                .RunAsync(script, TimeSpan.FromSeconds(SilentTimeoutSeconds), token)
                 .ConfigureAwait(false);
 
             return new UninstallResult
             {
-                Success = result.ExitCode == 0,
+                Success = result.ExitCode == 0 && !result.TimedOut && !result.Cancelled,
                 ExitCode = result.ExitCode,
-                Message = result.ExitCode == 0 ? string.Empty : result.Error.Trim()
+                TimedOut = result.TimedOut,
+                Cancelled = result.Cancelled,
+                Message = result.Cancelled
+                    ? "Store removal was cancelled"
+                    : result.TimedOut
+                        ? "Store removal exceeded the time limit"
+                        : result.ExitCode == 0 ? string.Empty : result.Error.Trim()
             };
         }
 
         private async Task<ExecutionOutcome> ExecuteAsync(
             List<string> arguments,
-            TimeSpan? timeout,
+            TimeSpan timeout,
             IProgress<string> stats,
-            CancellationToken token)
+            CancellationToken token,
+            bool silent)
         {
+            var workingDirectory = arguments.Count > 0
+                ? Path.GetDirectoryName(arguments[0])
+                : string.Empty;
+            if (string.IsNullOrWhiteSpace(workingDirectory) || !Directory.Exists(workingDirectory))
+            {
+                workingDirectory = Path.GetDirectoryName(UninstallCommands.ResolveExecutable(arguments[0]));
+            }
+
+            if (string.IsNullOrWhiteSpace(workingDirectory) || !Directory.Exists(workingDirectory))
+            {
+                workingDirectory = Environment.CurrentDirectory;
+            }
+
             var prepared = UninstallCommands.PrepareProcessArguments(arguments);
+            var executable = prepared[0];
+
             var startInfo = new ProcessStartInfo
             {
-                FileName = prepared[0],
+                FileName = executable,
                 Arguments = UninstallCommands.QuoteCommandLine(prepared.Skip(1)),
+                WorkingDirectory = workingDirectory,
                 UseShellExecute = false,
-                CreateNoWindow = true,
-                WindowStyle = ProcessWindowStyle.Hidden
+                CreateNoWindow = silent,
+                WindowStyle = silent ? ProcessWindowStyle.Hidden : ProcessWindowStyle.Normal
             };
 
             Log.Info("Starting uninstaller: " + UninstallCommands.QuoteCommandLine(prepared));
-
-            var process = Process.Start(startInfo);
-            if (process == null)
+            using (var job = ProcessJob.Start(startInfo))
             {
-                throw new InvalidOperationException("Could not start the uninstaller");
-            }
+                var clock = Stopwatch.StartNew();
+                var lastStats = 0d;
+                var lastActiveCount = uint.MaxValue;
 
-            var approved = new HashSet<int>();
-            var clock = Stopwatch.StartNew();
-            var lastStats = 0d;
-
-            using (process)
-            {
                 while (true)
                 {
+                    uint active;
+                    try
+                    {
+                        active = job.ActiveProcessCount;
+                    }
+                    catch (System.ComponentModel.Win32Exception exception)
+                    {
+                        Log.Warn("Could not query the uninstaller process job: " + exception.Message);
+                        active = job.RootHasExited ? 0u : 1u;
+                    }
+
+                    if (active == 0)
+                    {
+                        var exitCode = job.RootExitCode;
+                        return new ExecutionOutcome { ExitCode = exitCode };
+                    }
+
                     if (token.IsCancellationRequested)
                     {
-                        ProcessService.KillTree(process.Id);
-                        return new ExecutionOutcome { Message = "Cancelled" };
+                        job.RequestGracefulClose();
+                        var graceDeadline = DateTime.UtcNow.AddSeconds(CancellationGraceSeconds);
+                        while (DateTime.UtcNow < graceDeadline)
+                        {
+                            await Task.Delay(PollMilliseconds).ConfigureAwait(false);
+                            try
+                            {
+                                if (job.ActiveProcessCount == 0)
+                                {
+                                    break;
+                                }
+                            }
+                            catch (System.ComponentModel.Win32Exception)
+                            {
+                                break;
+                            }
+                        }
+
+                        var stillActive = true;
+                        try
+                        {
+                            stillActive = job.ActiveProcessCount > 0;
+                        }
+                        catch (System.ComponentModel.Win32Exception)
+                        {
+                        }
+
+                        return new ExecutionOutcome
+                        {
+                            ExitCode = job.RootHasExited ? (int?)job.RootExitCode : null,
+                            StillRunning = stillActive,
+                            Cancelled = true,
+                            Message = stillActive
+                                ? "Cancellation requested. The installer remains running and was not force-terminated."
+                                : "Uninstall cancelled."
+                        };
                     }
 
-                    if (process.WaitForExit(PollMilliseconds))
+                    if (clock.Elapsed >= timeout)
                     {
-                        break;
+                        return new ExecutionOutcome
+                        {
+                            ExitCode = job.RootHasExited ? (int?)job.RootExitCode : null,
+                            StillRunning = true,
+                            TimedOut = true,
+                            Message = "The uninstaller exceeded the time limit. Its process group was left running to avoid interrupting an installation transaction."
+                        };
                     }
 
-                    foreach (var pid in ProcessService.DescendantPids(process.Id))
+                    if (clock.Elapsed.TotalSeconds - lastStats >= 1.5)
                     {
-                        approved.Add(pid);
-                    }
+                        lastStats = clock.Elapsed.TotalSeconds;
+                        if (active != lastActiveCount)
+                        {
+                            lastActiveCount = active;
+                        }
 
-                    var elapsed = clock.Elapsed.TotalSeconds;
-                    if (timeout.HasValue && elapsed >= timeout.Value.TotalSeconds)
-                    {
-                        ProcessService.KillTree(process.Id);
-                        throw new TimeoutException();
-                    }
-
-                    if (elapsed - lastStats >= StatsSeconds)
-                    {
-                        lastStats = elapsed;
                         stats?.Report(string.Format(
-                            "Elapsed: {0:0} s   |   Memory usage: {1:0.0} MB",
-                            elapsed,
-                            ProcessService.TreeMemoryMb(process.Id)));
+                            "Elapsed: {0:0} s   |   Active uninstaller processes: {1}   |   Memory: {2:0.0} MB",
+                            clock.Elapsed.TotalSeconds,
+                            active,
+                            job.RootWorkingSetMb));
                     }
+
+                    await Task.Delay(PollMilliseconds).ConfigureAwait(false);
                 }
-
-                var exitCode = process.ExitCode;
-                var stillRunning = await SettleAsync(approved, token).ConfigureAwait(false);
-                if (stillRunning)
-                {
-                    Log.Warn("Uninstaller process " + process.Id + " finished, but child processes are still running");
-                }
-
-                return new ExecutionOutcome { ExitCode = exitCode, StillRunning = stillRunning };
-            }
-        }
-
-        private static async Task<bool> SettleAsync(HashSet<int> approved, CancellationToken token)
-        {
-            if (approved.Count == 0)
-            {
-                return false;
-            }
-
-            var deadline = DateTime.UtcNow.AddSeconds(SettleSeconds);
-            while (DateTime.UtcNow < deadline)
-            {
-                if (token.IsCancellationRequested)
-                {
-                    return false;
-                }
-
-                var alive = new HashSet<int>();
-                foreach (var pid in approved)
-                {
-                    using (var process = TryGetProcess(pid))
-                    {
-                        if (process != null)
-                        {
-                            alive.Add(pid);
-                        }
-                    }
-                }
-
-                foreach (var pid in alive.ToArray())
-                {
-                    foreach (var child in ProcessService.DescendantPids(pid))
-                    {
-                        if (approved.Add(child))
-                        {
-                            alive.Add(child);
-                        }
-                    }
-                }
-
-                if (alive.Count == 0)
-                {
-                    return false;
-                }
-
-                await Task.Delay(200, token).ConfigureAwait(false);
-            }
-
-            return approved.Count > 0;
-        }
-
-        private static Process TryGetProcess(int pid)
-        {
-            try
-            {
-                var process = Process.GetProcessById(pid);
-                if (!process.HasExited)
-                {
-                    return process;
-                }
-
-                process.Dispose();
-                return null;
-            }
-            catch (ArgumentException)
-            {
-                return null;
-            }
-            catch (InvalidOperationException)
-            {
-                return null;
             }
         }
 

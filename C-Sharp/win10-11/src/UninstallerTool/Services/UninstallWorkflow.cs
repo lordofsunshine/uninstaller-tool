@@ -20,11 +20,23 @@ namespace UninstallerTool.Services
 
         private readonly Window _owner;
         private readonly MainViewModel _viewModel;
+        private CancellationTokenSource _cancellation;
 
         public UninstallWorkflow(Window owner, MainViewModel viewModel)
         {
             _owner = owner;
             _viewModel = viewModel;
+        }
+
+        public void Cancel()
+        {
+            try
+            {
+                _cancellation?.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
 
         public async Task<bool> RunAsync(IReadOnlyList<ProgramEntry> programs, bool silent)
@@ -34,63 +46,138 @@ namespace UninstallerTool.Services
                 return false;
             }
 
-            var ready = ConfirmRunning(programs);
-            if (ready == null)
-            {
-                return false;
-            }
-
-            if (ready.Count == 0)
-            {
-                _viewModel.SetStatusMessage("Nothing left to uninstall");
-                return false;
-            }
-
+            _cancellation?.Dispose();
+            _cancellation = new CancellationTokenSource();
+            var token = _cancellation.Token;
             _viewModel.SetBusy(true);
-            _viewModel.SetProgress(true, false, 0, ready.Count);
-            _viewModel.SetStatusMessage("Starting the uninstaller\u2026");
+            _viewModel.SetProgress(true, false, 0, programs == null ? 0 : programs.Count);
+            _viewModel.SetStatusMessage("Preparing uninstall operations…");
 
-            UninstallSummary summary;
+            UninstallSummary summary = null;
             try
             {
+                var accepted = ConfirmUninstallerTrust(programs, silent);
+                if (accepted.Count == 0)
+                {
+                    _viewModel.SetStatusMessage("No approved uninstallers to run");
+                    return false;
+                }
+
+                var ready = await ConfirmRunningAsync(accepted, token).ConfigureAwait(true);
+                if (ready == null || token.IsCancellationRequested)
+                {
+                    return false;
+                }
+
+                if (ready.Count == 0)
+                {
+                    _viewModel.SetStatusMessage("Nothing left to uninstall");
+                    return false;
+                }
+
+                _viewModel.SetProgress(true, false, 0, ready.Count);
+                _viewModel.SetStatusMessage("Starting the uninstaller…");
+
                 var progress = new Progress<UninstallProgress>(OnProgress);
                 var stats = new Progress<string>(_viewModel.AppendStatusMessage);
                 var runner = new UninstallRunner();
-                summary = await runner.RunAsync(ready, silent, progress, stats, CancellationToken.None);
+                summary = await runner.RunAsync(ready, silent, progress, stats, token).ConfigureAwait(true);
+
+                if (summary.Uninstalled.Count > 0)
+                {
+                    StoreApps.InvalidateCache();
+                    await ReviewLeftoversAsync(summary, token).ConfigureAwait(true);
+                }
+                else if (summary.Results.Any(item => item.Cancelled || item.TimedOut))
+                {
+                    _viewModel.SetStatusMessage("Uninstallation was cancelled or timed out; no cleanup was started");
+                }
+                else
+                {
+                    _viewModel.SetStatusMessage("No programs were uninstalled");
+                }
+
+                if (summary.RebootRequired.Count > 0)
+                {
+                    var names = string.Join(Environment.NewLine, summary.RebootRequired.Take(10));
+                    MessageDialog.Show(
+                        _owner,
+                        "Restart required",
+                        "These programs requested a restart to finish removal:" + Environment.NewLine + Environment.NewLine +
+                        names + Environment.NewLine + Environment.NewLine +
+                        "Please restart Windows when convenient.",
+                        MessageResult.Ok);
+                }
+
+                return summary.Uninstalled.Count > 0;
+            }
+            catch (OperationCanceledException)
+            {
+                _viewModel.SetStatusMessage("Cancellation requested. Running installers were not force-terminated.");
+                return summary != null && summary.Uninstalled.Count > 0;
             }
             catch (Exception exception)
             {
                 Log.Exception("Uninstall failed", exception);
+                MessageDialog.Show(_owner, "Uninstall error", exception.Message, MessageResult.Ok);
+                _viewModel.SetStatusMessage("Uninstallation failed");
+                return summary != null && summary.Uninstalled.Count > 0;
+            }
+            finally
+            {
                 _viewModel.SetBusy(false);
                 _viewModel.SetProgress(false, false, 0, 1);
-                MessageDialog.Show(_owner, "Uninstall error", exception.Message, MessageResult.Ok);
-                return false;
+                _viewModel.SetStatusMessage(null);
+                _cancellation?.Dispose();
+                _cancellation = null;
             }
+        }
 
-            if (summary.Uninstalled.Count > 0)
+        private List<ProgramEntry> ConfirmUninstallerTrust(IReadOnlyList<ProgramEntry> programs, bool silent)
+        {
+            var accepted = new List<ProgramEntry>();
+            foreach (var program in programs ?? new ProgramEntry[0])
             {
-                StoreApps.InvalidateCache();
+                if (ProcessService.ContainsCurrentProcess(program))
+                {
+                    var message = "The selected program contains the running Uninstaller Tool executable and cannot uninstall itself while it is open.";
+                    Log.Warn(message);
+                    _viewModel.SetStatus(program.Key, ProgramStatus.Error);
+                    _viewModel.SetStatusMessage(message);
+                    continue;
+                }
+
+                if (program.IsStoreApp)
+                {
+                    accepted.Add(program);
+                    continue;
+                }
+
+                var command = UninstallCommands.BuildUninstallCommand(program, silent);
+                var executable = command.Count == 0
+                    ? string.Empty
+                    : UninstallCommands.ResolveExecutable(command[0]);
+                if (executable.Length == 0)
+                {
+                    var message = silent
+                        ? "No verified silent uninstall command is available for " + program.Name + ". The program was skipped."
+                        : "The registered uninstall executable could not be found at its exact path for " + program.Name + ". The program was skipped.";
+                    Log.Warn(message);
+                    _viewModel.SetStatusMessage(message);
+                    continue;
+                }
+
+                if (Safety.HasReparseComponent(executable))
+                {
+                    Log.Warn("Skipped an uninstaller whose path contains a reparse point: " + executable);
+                    _viewModel.SetStatusMessage("The uninstall executable is inside a linked or inaccessible path. The program was skipped.");
+                    continue;
+                }
+
+                accepted.Add(program);
             }
 
-            await ReviewLeftoversAsync(summary);
-
-            _viewModel.SetBusy(false);
-            _viewModel.SetProgress(false, false, 0, 1);
-            _viewModel.SetStatusMessage("Uninstallation completed");
-
-            if (summary.RebootRequired.Count > 0)
-            {
-                var names = string.Join(Environment.NewLine, summary.RebootRequired.Take(10));
-                MessageDialog.Show(
-                    _owner,
-                    "Restart required",
-                    "These programs requested a restart to finish removal:" + Environment.NewLine + Environment.NewLine +
-                    names + Environment.NewLine + Environment.NewLine +
-                    "Please restart Windows when convenient.",
-                    MessageResult.Ok);
-            }
-
-            return summary.Uninstalled.Count > 0;
+            return accepted;
         }
 
         private void OnProgress(UninstallProgress progress)
@@ -107,63 +194,171 @@ namespace UninstallerTool.Services
             }
         }
 
-        private async Task ReviewLeftoversAsync(UninstallSummary summary)
+        private async Task ReviewLeftoversAsync(UninstallSummary summary, CancellationToken token)
         {
             if (summary.Uninstalled.Count == 0)
             {
-                _viewModel.SetStatusMessage("No programs were uninstalled");
                 return;
             }
 
             _viewModel.SetProgress(true, true, 0, 1);
-            _viewModel.SetStatusMessage("Checking for leftover files and registry entries\u2026");
+            _viewModel.SetStatusMessage("Checking for leftover files and registry entries…");
 
-            RegistrySnapshot snapshot = null;
-            var budget = LeftoverBudgetSeconds;
-
-            foreach (var program in summary.Uninstalled)
+            var combined = new Leftovers
             {
-                if (budget <= 0.5)
+                ProgramName = summary.Uninstalled.Count == 1
+                    ? summary.Uninstalled[0].Name
+                    : summary.Uninstalled.Count + " programs",
+                ProgramNames = summary.Uninstalled.Select(item => item.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+                UninstallResults = summary.Results.ToList()
+            };
+
+            var clock = Stopwatch.StartNew();
+            var protectedPrograms = new List<ProgramEntry>();
+            RegistrySnapshot snapshot = null;
+            try
+            {
+                var registryPrograms = await Task.Run(
+                    () => RegistryScanner.ScanInstalledPrograms().ToList(),
+                    token).ConfigureAwait(true);
+                var remainingPrograms = _viewModel.AllPrograms
+                    .Concat(registryPrograms)
+                    .Where(item => !summary.Uninstalled.Any(removed =>
+                        string.Equals(removed.Key, item.Key, StringComparison.Ordinal)))
+                    .GroupBy(item => item.Key, StringComparer.Ordinal)
+                    .Select(group => group.First())
+                    .ToList();
+                protectedPrograms = remainingPrograms;
+                snapshot = await Task.Run(
+                    () => RegistrySnapshot.Build(registryPrograms),
+                    token).ConfigureAwait(true);
+            }
+            catch (OperationCanceledException)
+            {
+                combined.TimedOut = true;
+                combined.SearchErrors.Add("Registry snapshot was cancelled");
+            }
+            catch (Exception exception)
+            {
+                Log.Exception("Registry snapshot failed", exception);
+                combined.SearchErrors.Add("Registry snapshot failed: " + exception.Message);
+            }
+
+            for (var index = 0; index < summary.Uninstalled.Count; index++)
+            {
+                var program = summary.Uninstalled[index];
+                var programsRemaining = summary.Uninstalled.Count - index;
+                var secondsRemaining = Math.Max(0, LeftoverBudgetSeconds - clock.Elapsed.TotalSeconds);
+                var remaining = secondsRemaining / programsRemaining;
+                if (remaining <= 0)
                 {
+                    combined.TimedOut = true;
+                    combined.SearchErrors.Add("The shared leftover search budget was exhausted before " + program.Name);
                     break;
                 }
 
-                var clock = Stopwatch.StartNew();
                 try
                 {
-                    if (snapshot == null)
-                    {
-                        snapshot = await Task.Run(() => RegistrySnapshot.Build());
-                    }
-
-                    var remaining = budget;
-                    var model = program;
+                    var current = program;
                     var currentSnapshot = snapshot;
-                    var result = await Task.Run(() => LeftoverSearch.Search(model, currentSnapshot, remaining, null));
-                    budget -= clock.Elapsed.TotalSeconds;
+                    var result = await Task.Run(
+                        () => LeftoverSearch.Search(
+                            current,
+                            currentSnapshot,
+                            remaining,
+                            () => token.IsCancellationRequested,
+                            protectedPrograms),
+                        token).ConfigureAwait(true);
 
-                    if (result.HasItems)
+                    combined.TimedOut |= result.TimedOut;
+                    foreach (var file in result.Files)
                     {
-                        _viewModel.SetStatusMessage("Leftover items found");
-                        var dialog = new LeftoversDialog(result) { Owner = _owner };
-                        dialog.ShowDialog();
+                        var key = Safety.NormalizePath(file);
+                        if (key.Length == 0)
+                        {
+                            continue;
+                        }
+
+                        var existing = combined.Files.FirstOrDefault(item =>
+                            string.Equals(Safety.NormalizePath(item), key, StringComparison.OrdinalIgnoreCase));
+                        if (existing == null)
+                        {
+                            combined.Files.Add(file);
+                            existing = file;
+                        }
+
+                        AddOwner(combined.FileOwners, existing, program.Name);
                     }
-                    else
+
+                    foreach (var entry in result.Registry)
                     {
-                        _viewModel.SetStatusMessage("No leftovers found for " + result.ProgramName);
+                        var existing = combined.Registry.FirstOrDefault(item =>
+                            string.Equals(item.Path, entry.Path, StringComparison.OrdinalIgnoreCase));
+                        if (existing == null)
+                        {
+                            combined.Registry.Add(entry);
+                            existing = entry;
+                        }
+
+                        AddOwner(combined.RegistryOwners, existing.Path, program.Name);
                     }
+
+                    combined.SearchErrors.AddRange(result.SearchErrors);
+                    if (token.IsCancellationRequested)
+                    {
+                        combined.TimedOut = true;
+                        break;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    combined.TimedOut = true;
+                    combined.SearchErrors.Add("Leftover search was cancelled for " + program.Name);
+                    break;
                 }
                 catch (Exception exception)
                 {
-                    Log.Exception("Leftover search failed", exception);
-                    _viewModel.SetStatusMessage("Leftover search failed");
-                    budget -= clock.Elapsed.TotalSeconds;
+                    Log.Exception("Leftover search failed for " + program.Name, exception);
+                    combined.SearchErrors.Add(program.Name + ": " + exception.Message);
                 }
             }
 
-            if (budget <= 0.5)
+            combined.Files = combined.Files
+                .OrderBy(item => item, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            combined.Registry = combined.Registry
+                .OrderBy(item => item.Path, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            _viewModel.SetStatusMessage(combined.HasItems
+                ? "Leftover items found across the selected programs"
+                : combined.TimedOut ? "No leftovers were identified before the search time limit" : "No leftovers found");
+            if (combined.SearchErrors.Count > 0)
             {
-                _viewModel.SetStatusMessage("Leftover search timed out");
+                Log.Warn(string.Join(" | ", combined.SearchErrors));
+            }
+
+            if (!combined.HasItems)
+            {
+                return;
+            }
+
+            var dialog = new LeftoversDialog(combined) { Owner = _owner };
+            dialog.ShowDialog();
+        }
+
+        private static void AddOwner(IDictionary<string, string> owners, string key, string owner)
+        {
+            if (!owners.TryGetValue(key, out var current))
+            {
+                owners[key] = owner;
+                return;
+            }
+
+            if (!current.Split(new[] { "; " }, StringSplitOptions.RemoveEmptyEntries)
+                .Contains(owner, StringComparer.OrdinalIgnoreCase))
+            {
+                owners[key] = current + "; " + owner;
             }
         }
 
@@ -185,29 +380,43 @@ namespace UninstallerTool.Services
             return false;
         }
 
-        private List<ProgramEntry> ConfirmRunning(IReadOnlyList<ProgramEntry> programs)
+        private async Task<List<ProgramEntry>> ConfirmRunningAsync(IReadOnlyList<ProgramEntry> programs, CancellationToken token)
         {
-            var snapshot = ProcessService.BatchFindRunning(programs);
+            token.ThrowIfCancellationRequested();
+            var processScan = Task.Run(() => ProcessService.BatchFindRunning(programs), token);
+            var serviceScan = Task.Run(() => (programs ?? Array.Empty<ProgramEntry>())
+                .ToDictionary(item => item.Key, ServiceControlService.FindRunningServices, StringComparer.Ordinal), token);
+            await Task.WhenAll(processScan, serviceScan).ConfigureAwait(true);
+            token.ThrowIfCancellationRequested();
+
+            var processSnapshot = processScan.Result;
+            var serviceSnapshot = serviceScan.Result;
             var ready = new List<ProgramEntry>();
 
-            foreach (var program in programs)
+            foreach (var program in programs ?? Array.Empty<ProgramEntry>())
             {
-                if (!snapshot.TryGetValue(program.Key, out var entries) || entries.Count == 0)
+                token.ThrowIfCancellationRequested();
+                processSnapshot.TryGetValue(program.Key, out var processes);
+                serviceSnapshot.TryGetValue(program.Key, out var services);
+                processes = processes ?? new List<ProcessEntry>();
+                services = services ?? new List<ServiceInfo>();
+
+                if (processes.Count == 0 && services.Count == 0)
                 {
                     ready.Add(program);
                     continue;
                 }
 
-                var listing = string.Join(
-                    Environment.NewLine,
-                    entries.Take(10).Select(entry => "PID " + entry.Pid + "  -  " + entry.Name));
-
+                var lines = processes.Take(10)
+                    .Select(entry => "PID " + entry.Pid + "  -  " + entry.Name)
+                    .Concat(services.Select(service => "Service: " + service.DisplayName + " (" + service.Name + ")"))
+                    .ToList();
                 var answer = MessageDialog.Show(
                     _owner,
                     "Program is running",
-                    program.Name + " is currently running:" + Environment.NewLine + Environment.NewLine +
-                    listing + Environment.NewLine + Environment.NewLine +
-                    "Terminate it and continue?",
+                    program.Name + " is currently using related files:" + Environment.NewLine + Environment.NewLine +
+                    string.Join(Environment.NewLine, lines) + Environment.NewLine + Environment.NewLine +
+                    "Stop its services and close related processes, then continue?",
                     MessageResult.Yes,
                     MessageResult.No,
                     MessageResult.Cancel);
@@ -219,19 +428,53 @@ namespace UninstallerTool.Services
 
                 if (answer == MessageResult.No)
                 {
-                    Log.Info("Skipped " + program.Name + " because it is running");
+                    Log.Info("Skipped " + program.Name + " because related processes or services are running");
                     continue;
                 }
 
-                var (_, errors) = ProcessService.KillProcesses(entries);
-                var remaining = ProcessService.FindRunning(program);
-                if (remaining.Count > 0)
+                if (services.Count > 0)
                 {
-                    var details = string.Join("; ", errors.Take(3));
+                    var serviceErrors = await Task.Run(() => ServiceControlService.StopServices(services, TimeSpan.FromSeconds(12)), token)
+                        .ConfigureAwait(true);
+                    foreach (var error in serviceErrors)
+                    {
+                        Log.Warn("Could not stop service for " + program.Name + ": " + error);
+                    }
+                }
+
+                if (processes.Count > 0)
+                {
+                    var killResult = await Task.Run(() => ProcessService.KillProcesses(processes), token)
+                        .ConfigureAwait(true);
+                    foreach (var error in killResult.Errors)
+                    {
+                        Log.Warn("Could not close process for " + program.Name + ": " + error);
+                    }
+                }
+
+                List<ProcessEntry> remainingProcesses = new List<ProcessEntry>();
+                List<ServiceInfo> remainingServices = new List<ServiceInfo>();
+                for (var attempt = 0; attempt < 10; attempt++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    await Task.Delay(500, token).ConfigureAwait(true);
+                    var processCheck = Task.Run(() => ProcessService.FindRunning(program), token);
+                    var serviceCheck = Task.Run(() => ServiceControlService.FindRunningServices(program), token);
+                    await Task.WhenAll(processCheck, serviceCheck).ConfigureAwait(true);
+                    remainingProcesses = processCheck.Result;
+                    remainingServices = serviceCheck.Result;
+                    if (remainingProcesses.Count == 0 && remainingServices.Count == 0)
+                    {
+                        break;
+                    }
+                }
+
+                if (remainingProcesses.Count > 0 || remainingServices.Count > 0)
+                {
                     MessageDialog.Show(
                         _owner,
-                        "Could not terminate",
-                        program.Name + " is still running and will be skipped." + Environment.NewLine + details,
+                        "Program is still running",
+                        program.Name + " is still using files or a service restarted. This program will be skipped.",
                         MessageResult.Ok);
                     continue;
                 }

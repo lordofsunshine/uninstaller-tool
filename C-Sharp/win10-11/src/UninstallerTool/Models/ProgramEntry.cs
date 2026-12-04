@@ -66,6 +66,8 @@ namespace UninstallerTool.Models
 
         public string RegistryHive { get; set; } = string.Empty;
 
+        public string RegistryViewName { get; set; } = string.Empty;
+
         public string RegistrySubkey { get; set; } = string.Empty;
 
         public bool Checked

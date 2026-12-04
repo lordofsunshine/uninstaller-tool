@@ -55,6 +55,27 @@ namespace UninstallerTool.Infrastructure
             {
                 window.Height = window.MinHeight;
             }
+
+            var virtualBounds = new Rect(
+                SystemParameters.VirtualScreenLeft,
+                SystemParameters.VirtualScreenTop,
+                SystemParameters.VirtualScreenWidth,
+                SystemParameters.VirtualScreenHeight);
+            var width = double.IsNaN(window.Width) ? window.MinWidth : window.Width;
+            var height = double.IsNaN(window.Height) ? window.MinHeight : window.Height;
+            var positionIsValid = !double.IsNaN(window.Left) &&
+                                  !double.IsNaN(window.Top) &&
+                                  virtualBounds.IntersectsWith(new Rect(window.Left, window.Top, width, height));
+            if (!positionIsValid)
+            {
+                window.Left = Math.Max(area.Left, area.Left + (area.Width - width) / 2);
+                window.Top = Math.Max(area.Top, area.Top + (area.Height - height) / 2);
+            }
+            else
+            {
+                window.Left = Math.Max(virtualBounds.Left - width + 64, Math.Min(window.Left, virtualBounds.Right - 64));
+                window.Top = Math.Max(virtualBounds.Top, Math.Min(window.Top, virtualBounds.Bottom - 64));
+            }
         }
     }
 }

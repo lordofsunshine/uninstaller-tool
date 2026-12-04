@@ -5,6 +5,7 @@ using System.ComponentModel;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Windows.Data;
 using UninstallerTool.Core;
 using UninstallerTool.Infrastructure;
 using UninstallerTool.Models;
@@ -18,6 +19,7 @@ namespace UninstallerTool.ViewModels
         private readonly List<ProgramEntry> _combined = new List<ProgramEntry>();
         private readonly HashSet<ProgramEntry> _subscribed = new HashSet<ProgramEntry>();
         private CancellationTokenSource _loading;
+        private bool _suppressProgramNotifications;
 
         private string _searchText = string.Empty;
         private int _sortMode;
@@ -37,9 +39,15 @@ namespace UninstallerTool.ViewModels
         public MainViewModel()
         {
             Programs = new ObservableCollection<ProgramEntry>();
+            ProgramView = CollectionViewSource.GetDefaultView(Programs);
+            ProgramView.Filter = FilterProgram;
         }
 
         public ObservableCollection<ProgramEntry> Programs { get; }
+
+        public ICollectionView ProgramView { get; }
+
+        public IReadOnlyList<ProgramEntry> AllPrograms => _combined.ToList();
 
         public string SearchText
         {
@@ -149,7 +157,7 @@ namespace UninstallerTool.ViewModels
 
         public int TotalCount => _combined.Count;
 
-        public int ShownCount => Programs.Count;
+        public int ShownCount => ProgramView.Cast<object>().Count();
 
         public long TotalSize => _combined.Sum(item => item.SizeBytes);
 
@@ -241,9 +249,17 @@ namespace UninstallerTool.ViewModels
         public void RestoreChecked(IEnumerable<string> keys)
         {
             var wanted = new HashSet<string>(keys ?? Enumerable.Empty<string>(), StringComparer.Ordinal);
-            foreach (var program in _combined)
+            _suppressProgramNotifications = true;
+            try
             {
-                program.Checked = wanted.Contains(program.Key);
+                foreach (var program in _combined)
+                {
+                    program.Checked = wanted.Contains(program.Key);
+                }
+            }
+            finally
+            {
+                _suppressProgramNotifications = false;
             }
 
             UpdateSummary();
@@ -314,7 +330,7 @@ namespace UninstallerTool.ViewModels
                 return;
             }
 
-            if (IsLoading || IsBusy)
+            if (IsLoading || IsStoreLoading || IsBusy)
             {
                 return;
             }
@@ -352,7 +368,7 @@ namespace UninstallerTool.ViewModels
 
             if (_searchText.Trim().Length > 0)
             {
-                Subtitle = Programs.Count + " of " + total + " programs shown";
+                Subtitle = ShownCount + " of " + total + " programs shown";
                 return;
             }
 
@@ -374,7 +390,6 @@ namespace UninstallerTool.ViewModels
             var checkedKeys = CheckedKeys();
             _registry.Clear();
             _registry.AddRange(programs);
-            IsLoading = false;
             IsStoreLoading = true;
             Rebuild(checkedKeys);
             UpdateSubtitle();
@@ -400,31 +415,34 @@ namespace UninstallerTool.ViewModels
 
         private void Rebuild(IEnumerable<string> checkedKeys)
         {
-            var previous = checkedKeys as HashSet<string> ?? new HashSet<string>(checkedKeys ?? Enumerable.Empty<string>(), StringComparer.Ordinal);
+            var previous = new HashSet<string>(checkedKeys ?? Enumerable.Empty<string>(), StringComparer.Ordinal);
             var seen = new HashSet<string>(StringComparer.Ordinal);
-            _combined.Clear();
 
-            foreach (var program in _registry.Concat(_store))
+            _suppressProgramNotifications = true;
+            try
             {
-                if (!seen.Add(program.Key))
-                {
-                    continue;
-                }
+                UnsubscribeAll();
+                _combined.Clear();
+                Programs.Clear();
 
-                program.Checked = previous.Contains(program.Key);
-                _combined.Add(program);
-                Subscribe(program);
-            }
-
-            if (previous.Count > 0)
-            {
-                foreach (var program in _combined)
+                foreach (var program in _registry.Concat(_store))
                 {
+                    if (program == null || !seen.Add(program.Key))
+                    {
+                        continue;
+                    }
+
                     program.Checked = previous.Contains(program.Key);
+                    _combined.Add(program);
+                    Programs.Add(program);
+                    Subscribe(program);
                 }
             }
+            finally
+            {
+                _suppressProgramNotifications = false;
+            }
 
-            _combined.Sort((left, right) => string.Compare(left.Name, right.Name, StringComparison.OrdinalIgnoreCase));
             ApplyView();
             UpdateSummary();
         }
@@ -445,67 +463,94 @@ namespace UninstallerTool.ViewModels
             program.PropertyChanged += OnProgramChanged;
         }
 
+        private void UnsubscribeAll()
+        {
+            foreach (var program in _subscribed)
+            {
+                program.PropertyChanged -= OnProgramChanged;
+            }
+
+            _subscribed.Clear();
+        }
+
         private void OnProgramChanged(object sender, PropertyChangedEventArgs args)
         {
-            if (args.PropertyName == nameof(ProgramEntry.Checked))
+            if (!_suppressProgramNotifications && args.PropertyName == nameof(ProgramEntry.Checked))
             {
                 UpdateSummary();
             }
         }
 
+        private bool FilterProgram(object value)
+        {
+            var program = value as ProgramEntry;
+            if (program == null)
+            {
+                return false;
+            }
+
+            var query = _searchText.Trim();
+            if (query.Length == 0)
+            {
+                return true;
+            }
+
+            return program.Name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   program.Publisher.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   program.Version.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         private void ApplyView()
         {
-            var query = _searchText.Trim().ToLowerInvariant();
-            IEnumerable<ProgramEntry> items = _combined;
-
-            if (query.Length > 0)
-            {
-                items = items.Where(item =>
-                    (item.Name + " " + item.Publisher + " " + item.Version).ToLowerInvariant().Contains(query));
-            }
+            ProgramView.Filter = FilterProgram;
+            ProgramView.SortDescriptions.Clear();
 
             switch (_sortMode)
             {
                 case 1:
-                    items = items
-                        .OrderByDescending(item => item.SizeKb)
-                        .ThenBy(item => item.Name, StringComparer.OrdinalIgnoreCase);
+                    ProgramView.SortDescriptions.Add(new SortDescription(nameof(ProgramEntry.SizeKb), ListSortDirection.Descending));
+                    ProgramView.SortDescriptions.Add(new SortDescription(nameof(ProgramEntry.Name), ListSortDirection.Ascending));
                     break;
                 case 2:
-                    items = items
-                        .OrderByDescending(item => item.InstallDate, StringComparer.OrdinalIgnoreCase)
-                        .ThenBy(item => item.Name, StringComparer.OrdinalIgnoreCase);
+                    ProgramView.SortDescriptions.Add(new SortDescription(nameof(ProgramEntry.InstallDate), ListSortDirection.Descending));
+                    ProgramView.SortDescriptions.Add(new SortDescription(nameof(ProgramEntry.Name), ListSortDirection.Ascending));
                     break;
                 case 3:
-                    items = items
-                        .OrderBy(item => item.Publisher, StringComparer.OrdinalIgnoreCase)
-                        .ThenBy(item => item.Name, StringComparer.OrdinalIgnoreCase);
+                    ProgramView.SortDescriptions.Add(new SortDescription(nameof(ProgramEntry.Publisher), ListSortDirection.Ascending));
+                    ProgramView.SortDescriptions.Add(new SortDescription(nameof(ProgramEntry.Name), ListSortDirection.Ascending));
                     break;
                 default:
-                    items = items.OrderBy(item => item.Name, StringComparer.OrdinalIgnoreCase);
+                    ProgramView.SortDescriptions.Add(new SortDescription(nameof(ProgramEntry.Name), ListSortDirection.Ascending));
                     break;
             }
 
-            Programs.Clear();
-            foreach (var item in items)
-            {
-                Programs.Add(item);
-            }
+            ProgramView.Refresh();
         }
 
         private (string Bold, string Detail) BuildDefaultSummary()
         {
-            var checkedPrograms = CheckedPrograms;
-            if (checkedPrograms.Count == 0)
+            var count = 0;
+            long size = 0;
+            foreach (var program in _combined)
+            {
+                if (!program.Checked)
+                {
+                    continue;
+                }
+
+                count++;
+                size += program.SizeBytes;
+            }
+
+            if (count == 0)
             {
                 return (string.Empty, "No programs selected");
             }
 
-            var size = checkedPrograms.Sum(item => item.SizeBytes);
             var rest = size > 0
                 ? "selected   \u00b7   ~" + Formatting.FormatSize(size) + " to be freed"
                 : "selected";
-            return (checkedPrograms.Count.ToString(), rest);
+            return (count.ToString(), rest);
         }
 
         private void UpdateProgressVisibility()

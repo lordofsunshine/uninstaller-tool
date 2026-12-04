@@ -20,7 +20,7 @@
 | Architecture | x64 |
 | .NET Framework | 4.8+ |
 | Target framework | `net48` |
-| Setup compiler | Inno Setup 6 |
+| Setup compiler | Inno Setup 6.3+ |
 
 ### Build
 
@@ -40,12 +40,13 @@ powershell -ExecutionPolicy Bypass -File .\win10-11\build.ps1 -SkipTests
 ### Requirements
 
 - .NET SDK;
-- Inno Setup 6.
+- Inno Setup 6.3 or later.
 
 ### Notes
 
 - The installer checks for .NET Framework 4.8 (`Release >= 528040`).
 - Only x64 architecture is supported.
+- Inno Setup 6.3 or later is required for `x64compatible`.
 - All features are available, including Microsoft Store support.
 
 ---
@@ -65,7 +66,7 @@ powershell -ExecutionPolicy Bypass -File .\win10-11\build.ps1 -SkipTests
 | Архитектура | x64 |
 | .NET Framework | 4.8+ |
 | Target framework | `net48` |
-| Компилятор установщика | Inno Setup 6 |
+| Компилятор установщика | Inno Setup 6.3+ |
 
 ### Сборка
 
@@ -85,12 +86,13 @@ powershell -ExecutionPolicy Bypass -File .\win10-11\build.ps1 -SkipTests
 ### Требования
 
 - .NET SDK;
-- Inno Setup 6.
+- Inno Setup 6.3 or later.
 
 ### Особенности
 
 - Установщик проверяет .NET Framework 4.8 (`Release >= 528040`).
 - Разрешена только x64-архитектура.
+- Для `x64compatible` требуется Inno Setup 6.3 или новее.
 - Доступны все функции, включая Microsoft Store.
 
 </details>

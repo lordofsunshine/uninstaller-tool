@@ -3,7 +3,7 @@
 #define AppPublisher "Uninstaller Tool"
 #define AppId "{{6C1A4E7A-6F2B-4D2A-9E4A-2B0E1C7D3A51}"
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 
 [Setup]
@@ -16,10 +16,11 @@ VersionInfoVersion={#AppVersion}
 VersionInfoProductVersion={#AppVersion}
 VersionInfoDescription={#AppName} Setup
 VersionInfoCompany={#AppPublisher}
-DefaultDirName={localappdata}\Programs\Uninstaller Tool
+DefaultDirName={pf}\Uninstaller Tool
+UsePreviousAppDir=no
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
-PrivilegesRequired=lowest
+PrivilegesRequired=admin
 OutputDir=..\dist
 OutputBaseFilename=UninstallerTool-Setup-{#AppVersion}-Windows10-11-x64
 SetupIconFile=..\assets\app_icon.ico

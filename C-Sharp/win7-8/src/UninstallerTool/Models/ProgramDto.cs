@@ -47,6 +47,9 @@ namespace UninstallerTool.Models
         [DataMember(Name = "registry_subkey")]
         public string RegistrySubkey { get; set; }
 
+        [DataMember(Name = "registry_view")]
+        public string RegistryViewName { get; set; }
+
         public static ProgramDto FromProgram(ProgramEntry program)
         {
             return new ProgramDto
@@ -64,6 +67,7 @@ namespace UninstallerTool.Models
                 PackageFullName = program.PackageFullName,
                 PackageFamily = program.PackageFamily,
                 RegistryHive = program.RegistryHive,
+                RegistryViewName = program.RegistryViewName,
                 RegistrySubkey = program.RegistrySubkey
             };
         }
@@ -85,6 +89,7 @@ namespace UninstallerTool.Models
                 PackageFullName = PackageFullName ?? string.Empty,
                 PackageFamily = PackageFamily ?? string.Empty,
                 RegistryHive = RegistryHive ?? string.Empty,
+                RegistryViewName = RegistryViewName ?? string.Empty,
                 RegistrySubkey = RegistrySubkey ?? string.Empty
             };
         }

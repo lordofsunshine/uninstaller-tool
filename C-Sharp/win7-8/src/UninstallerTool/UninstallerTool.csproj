@@ -12,9 +12,6 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <Deterministic>true</Deterministic>
     <DebugType>none</DebugType>
-    <Version>1.0.0</Version>
-    <FileVersion>1.0.0.0</FileVersion>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
     <Company>Uninstaller Tool</Company>
     <Product>Uninstaller Tool</Product>
     <AssemblyTitle>Uninstaller Tool</AssemblyTitle>
@@ -32,6 +29,7 @@
 
   <ItemGroup>
     <Reference Include="System.Runtime.Serialization" />
+    <Reference Include="System.ServiceProcess" />
   </ItemGroup>
 
   <ItemGroup>

@@ -17,12 +17,45 @@
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
+        <Border x:Name="UpdateBanner"
+                Grid.Row="0"
+                Visibility="Collapsed"
+                Background="{DynamicResource PrimarySoftBrush}"
+                CornerRadius="12"
+                Padding="14,10"
+                Margin="0,0,0,12">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                    <TextBlock x:Name="UpdateTitle"
+                               FontSize="13"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource PrimaryBrush}" />
+                    <TextBlock x:Name="UpdateSubtitle"
+                               FontSize="12"
+                               Foreground="{DynamicResource TextSecondaryBrush}"
+                               Margin="0,2,0,0" />
+                </StackPanel>
+                <Button x:Name="UpdateButton"
+                        Grid.Column="1"
+                        Content="Download update"
+                        MinWidth="160"
+                        VerticalAlignment="Center"
+                        Style="{StaticResource PrimaryButton}"
+                        Click="OnUpdateClick" />
+            </Grid>
+        </Border>
+
         <controls:ProgressStrip x:Name="Progress"
-                                Grid.Row="0"
+                                Grid.Row="1"
                                 Height="4"
                                 Margin="0,0,0,12"
                                 IsIndeterminate="{Binding ProgressIndeterminate}"
@@ -30,7 +63,7 @@
                                 Maximum="{Binding ProgressMaximum}"
                                 Visibility="{Binding ProgressVisible, Converter={StaticResource BoolToVisibility}}" />
 
-        <Grid Grid.Row="1" Margin="0,0,0,12">
+        <Grid Grid.Row="2" Margin="0,0,0,12">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
@@ -39,12 +72,20 @@
                 <TextBlock Text="Uninstaller Tool" Style="{StaticResource AppTitleText}" />
                 <TextBlock Text="{Binding Subtitle}" Style="{StaticResource SubtitleText}" Margin="0,2,0,0" />
             </StackPanel>
-            <Border Grid.Column="1" Style="{StaticResource VersionBadge}">
-                <TextBlock x:Name="VersionText" Style="{StaticResource BadgeText}" />
-            </Border>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top">
+                <Button x:Name="CancelOperationButton"
+                        Content="Cancel operation"
+                        Visibility="Collapsed"
+                        Margin="0,0,8,0"
+                        Style="{StaticResource SecondaryButton}"
+                        Click="OnCancelOperationClick" />
+                <Border Style="{StaticResource VersionBadge}">
+                    <TextBlock x:Name="VersionText" Style="{StaticResource BadgeText}" />
+                </Border>
+            </StackPanel>
         </Grid>
 
-        <Grid Grid.Row="2" Margin="0,0,0,12">
+        <Grid Grid.Row="3" Margin="0,0,0,12">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
@@ -117,7 +158,7 @@
                     Click="OnRefreshClick" />
         </Grid>
 
-        <Grid Grid.Row="3">
+        <Grid Grid.Row="4">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition x:Name="ListColumn" Width="*" MinWidth="320" />
                 <ColumnDefinition Width="10" />
@@ -152,7 +193,7 @@
             <views:DetailsPanel x:Name="Details" Grid.Column="2" />
         </Grid>
 
-        <Grid Grid.Row="4" Margin="0,12,0,0">
+        <Grid Grid.Row="5" Margin="0,12,0,0">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />

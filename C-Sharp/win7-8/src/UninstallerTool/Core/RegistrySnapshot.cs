@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.Win32;
 using UninstallerTool.Infrastructure;
 using UninstallerTool.Models;
@@ -26,12 +27,27 @@ namespace UninstallerTool.Core
             "office"
         };
 
-        private static readonly (RegistryHive Hive, RegistryView View, string HiveName, string Path)[] SoftwareBases =
+        private static readonly (RegistryHive Hive, RegistryView View, string HiveName, string Path)[] SoftwareBases = BuildSoftwareBases();
+
+        private static (RegistryHive Hive, RegistryView View, string HiveName, string Path)[] BuildSoftwareBases()
         {
-            (RegistryHive.LocalMachine, RegistryView.Registry64, "HKEY_LOCAL_MACHINE", @"SOFTWARE"),
-            (RegistryHive.LocalMachine, RegistryView.Registry64, "HKEY_LOCAL_MACHINE", @"SOFTWARE\WOW6432Node"),
-            (RegistryHive.CurrentUser, RegistryView.Default, "HKEY_CURRENT_USER", @"SOFTWARE")
-        };
+            if (!Environment.Is64BitOperatingSystem)
+            {
+                return new[]
+                {
+                    (RegistryHive.LocalMachine, RegistryView.Default, "HKEY_LOCAL_MACHINE", @"SOFTWARE"),
+                    (RegistryHive.CurrentUser, RegistryView.Default, "HKEY_CURRENT_USER", @"SOFTWARE")
+                };
+            }
+
+            return new[]
+            {
+                (RegistryHive.LocalMachine, RegistryView.Registry64, "HKEY_LOCAL_MACHINE", @"SOFTWARE"),
+                (RegistryHive.LocalMachine, RegistryView.Registry32, "HKEY_LOCAL_MACHINE", @"SOFTWARE"),
+                (RegistryHive.CurrentUser, RegistryView.Registry64, "HKEY_CURRENT_USER", @"SOFTWARE"),
+                (RegistryHive.CurrentUser, RegistryView.Registry32, "HKEY_CURRENT_USER", @"SOFTWARE")
+            };
+        }
 
         private static readonly Dictionary<string, RegistryHive> Hives =
             new Dictionary<string, RegistryHive>(StringComparer.Ordinal)
@@ -63,19 +79,28 @@ namespace UninstallerTool.Core
 
         public static RegistrySnapshot Build()
         {
-            var entries = new List<RegistryEntry>();
+            return Build(RegistryScanner.ScanInstalledPrograms());
+        }
 
-            foreach (var root in RegistryScanner.UninstallBases)
+        public static RegistrySnapshot Build(IEnumerable<ProgramEntry> installedPrograms)
+        {
+            var entries = new List<RegistryEntry>();
+            foreach (var program in installedPrograms ?? Enumerable.Empty<ProgramEntry>())
             {
-                foreach (var (keyName, displayName) in EnumerateSubKeys(root.Hive, root.View, root.Path))
+                if (string.IsNullOrWhiteSpace(program.RegistryHive) ||
+                    string.IsNullOrWhiteSpace(program.RegistrySubkey))
                 {
-                    entries.Add(new RegistryEntry(
-                        root.HiveName,
-                        root.Path + "\\" + keyName,
-                        displayName,
-                        keyName,
-                        RegistryEntryKind.Uninstall));
+                    continue;
                 }
+
+                var keyName = program.RegistrySubkey.Substring(program.RegistrySubkey.LastIndexOf('\\') + 1);
+                entries.Add(new RegistryEntry(
+                    program.RegistryHive,
+                    program.RegistrySubkey,
+                    program.Name,
+                    keyName,
+                    RegistryEntryKind.Uninstall,
+                    program.RegistryViewName));
             }
 
             foreach (var (hive, view, hiveName, basePath) in SoftwareBases)
@@ -100,7 +125,8 @@ namespace UninstallerTool.Core
                             vendorPath + "\\" + productName,
                             string.Empty,
                             productName,
-                            RegistryEntryKind.Vendor));
+                            RegistryEntryKind.Vendor,
+                            view.ToString()));
                     }
                 }
             }
@@ -123,16 +149,18 @@ namespace UninstallerTool.Core
 
             void Add(RegistryEntry entry)
             {
-                var key = entry.Path.ToLowerInvariant();
+                var key = entry.Hive + "|" + entry.RegistryViewName + "|" + entry.Path;
                 if (seen.Add(key))
                 {
                     matches.Add(entry);
                 }
             }
 
-            if (_byDisplayName.TryGetValue(normalizedName, out var byDisplay))
+            foreach (var entry in Entries.Where(item => item.Kind == RegistryEntryKind.Uninstall))
             {
-                foreach (var entry in byDisplay.Where(item => item.Kind == RegistryEntryKind.Uninstall))
+                var displayName = itemDisplayName(entry);
+                var normalizedDisplay = Formatting.NormalizeName(displayName);
+                if (normalizedDisplay == normalizedName || SafeVersionedDisplayMatch(displayName, name))
                 {
                     Add(entry);
                 }
@@ -157,6 +185,27 @@ namespace UninstallerTool.Core
             }
 
             return matches;
+        }
+
+        private static string itemDisplayName(RegistryEntry entry)
+        {
+            return entry.DisplayName ?? string.Empty;
+        }
+
+        private static bool SafeVersionedDisplayMatch(string displayName, string targetName)
+        {
+            var candidate = (displayName ?? string.Empty).Trim();
+            var target = (targetName ?? string.Empty).Trim();
+            if (candidate.Length <= target.Length || target.Length < 3 ||
+                !candidate.StartsWith(target, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            return Regex.IsMatch(
+                candidate.Substring(target.Length),
+                @"^[\s._(-]+(?:v(?:ersion)?\s*)?\d+(?:[._-]\d+)*(?:\s*\([^)]*\))?$",
+                RegexOptions.IgnoreCase);
         }
 
         public static bool IsSafeEntry(RegistryEntry entry)
@@ -229,7 +278,7 @@ namespace UninstallerTool.Core
             }
 
             Directory.CreateDirectory(directory);
-            var timestamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+            var timestamp = DateTime.Now.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N").Substring(0, 8);
             var safeName = new string(entry.Path
                 .Select(character => char.IsLetterOrDigit(character) || character == '.' || character == '_' || character == '-'
                     ? character
@@ -243,7 +292,7 @@ namespace UninstallerTool.Core
 
             var target = Path.Combine(directory, safeName + "-" + timestamp + ".reg");
             var hive = Hives[entry.Hive];
-            using (var baseKey = RegistryKey.OpenBaseKey(hive, RegistryView.Default))
+            using (var baseKey = RegistryKey.OpenBaseKey(hive, ParseRegistryView(entry.RegistryViewName)))
             using (var key = baseKey.OpenSubKey(entry.Subkey))
             {
                 if (key == null)
@@ -254,8 +303,9 @@ namespace UninstallerTool.Core
                 var builder = new StringBuilder();
                 builder.AppendLine("Windows Registry Editor Version 5.00");
                 builder.AppendLine();
-                WriteKey(builder, key, entry.Hive + "\\" + entry.Subkey);
-                File.WriteAllText(target, builder.ToString(), Encoding.Unicode);
+                WriteKey(builder, key, GetExportPath(entry));
+                var content = Encoding.Unicode.GetBytes(builder.ToString());
+                AtomicFile.Write(target, stream => stream.Write(content, 0, content.Length));
             }
 
             if (!File.Exists(target) || new FileInfo(target).Length == 0)
@@ -275,12 +325,35 @@ namespace UninstallerTool.Core
             }
 
             var hive = Hives[entry.Hive];
-            using (var baseKey = RegistryKey.OpenBaseKey(hive, RegistryView.Default))
+            using (var baseKey = RegistryKey.OpenBaseKey(hive, ParseRegistryView(entry.RegistryViewName)))
             {
-                DeleteTree(baseKey, entry.Subkey);
+                baseKey.DeleteSubKeyTree(entry.Subkey, false);
             }
 
             Log.Info("Deleted registry key: " + entry.Path);
+        }
+
+        private static string GetExportPath(RegistryEntry entry)
+        {
+            var fullPath = entry.Hive + "\\" + entry.Subkey;
+            if (!Environment.Is64BitOperatingSystem ||
+                !string.Equals(entry.RegistryViewName, RegistryView.Registry32.ToString(), StringComparison.OrdinalIgnoreCase))
+            {
+                return fullPath;
+            }
+
+            var prefix = entry.Hive + "\\SOFTWARE";
+            if (fullPath.StartsWith(prefix + "\\", StringComparison.OrdinalIgnoreCase))
+            {
+                return prefix + "\\WOW6432Node" + fullPath.Substring(prefix.Length);
+            }
+
+            if (string.Equals(fullPath, prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return prefix + "\\WOW6432Node";
+            }
+
+            return fullPath;
         }
 
         private static void WriteKey(StringBuilder builder, RegistryKey key, string fullPath)
@@ -315,17 +388,17 @@ namespace UninstallerTool.Core
                 value = key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
                 kind = key.GetValueKind(name);
             }
-            catch (IOException)
+            catch (IOException exception)
             {
-                return;
+                throw new IOException("Could not read registry value " + name, exception);
             }
-            catch (UnauthorizedAccessException)
+            catch (UnauthorizedAccessException exception)
             {
-                return;
+                throw new UnauthorizedAccessException("Could not read registry value " + name, exception);
             }
-            catch (System.Security.SecurityException)
+            catch (System.Security.SecurityException exception)
             {
-                return;
+                throw new System.Security.SecurityException("Could not read registry value " + name, exception);
             }
 
             if (value == null)
@@ -354,8 +427,13 @@ namespace UninstallerTool.Core
                 case RegistryValueKind.QWord:
                     encoded = EncodeBytes(BitConverter.GetBytes(Convert.ToInt64(value, CultureInfo.InvariantCulture)), "hex(b):");
                     break;
+                case RegistryValueKind.None:
+                    encoded = EncodeBytes(value as byte[], "hex(0):");
+                    break;
+                case RegistryValueKind.Unknown:
+                    throw new IOException("Registry value " + name + " has an unsupported value type");
                 default:
-                    return;
+                    throw new IOException("Registry value " + name + " has an unsupported value type: " + kind);
             }
 
             builder.Append(FormatValueName(name)).Append('=').AppendLine(encoded);
@@ -404,24 +482,6 @@ namespace UninstallerTool.Core
             return QuoteValue(name);
         }
 
-        private static void DeleteTree(RegistryKey parent, string path)
-        {
-            using (var key = parent.OpenSubKey(path, true))
-            {
-                if (key == null)
-                {
-                    return;
-                }
-
-                foreach (var child in key.GetSubKeyNames())
-                {
-                    DeleteTree(key, child);
-                }
-            }
-
-            parent.DeleteSubKey(path, false);
-        }
-
         private static void Add(Dictionary<string, List<RegistryEntry>> map, string key, RegistryEntry entry)
         {
             if (!map.TryGetValue(key, out var items))
@@ -431,6 +491,21 @@ namespace UninstallerTool.Core
             }
 
             items.Add(entry);
+        }
+
+        private static RegistryView ParseRegistryView(string value)
+        {
+            if (string.Equals(value, "Registry32", StringComparison.OrdinalIgnoreCase))
+            {
+                return RegistryView.Registry32;
+            }
+
+            if (string.Equals(value, "Registry64", StringComparison.OrdinalIgnoreCase))
+            {
+                return RegistryView.Registry64;
+            }
+
+            return RegistryView.Default;
         }
 
         private static List<string> SplitSubKey(string subkey)
@@ -470,6 +545,10 @@ namespace UninstallerTool.Core
                 yield break;
             }
             catch (System.Security.SecurityException)
+            {
+                yield break;
+            }
+            catch (ArgumentException)
             {
                 yield break;
             }
@@ -525,6 +604,9 @@ namespace UninstallerTool.Core
                 {
                 }
                 catch (System.Security.SecurityException)
+                {
+                }
+                catch (ArgumentException)
                 {
                 }
 

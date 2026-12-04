@@ -20,7 +20,7 @@
 | Architecture | x86 and x64 (AnyCPU) |
 | .NET Framework | 4.6.1+ |
 | Target framework | `net461` |
-| Setup compiler | Inno Setup 6 |
+| Setup compiler | Inno Setup 6.0+ |
 
 ### Build
 
@@ -40,7 +40,7 @@ powershell -ExecutionPolicy Bypass -File .\win7-8\build.ps1 -SkipTests
 ### Requirements
 
 - .NET SDK;
-- Inno Setup 6.
+- Inno Setup 6.0 or later.
 
 ### Notes
 
@@ -67,7 +67,7 @@ powershell -ExecutionPolicy Bypass -File .\win7-8\build.ps1 -SkipTests
 | Архитектура | x86 и x64 (AnyCPU) |
 | .NET Framework | 4.6.1+ |
 | Target framework | `net461` |
-| Компилятор установщика | Inno Setup 6 |
+| Компилятор установщика | Inno Setup 6.0+ |
 
 ### Сборка
 
@@ -87,7 +87,7 @@ powershell -ExecutionPolicy Bypass -File .\win7-8\build.ps1 -SkipTests
 ### Требования
 
 - .NET SDK;
-- Inno Setup 6.
+- Inno Setup 6.0 or later.
 
 ### Особенности
 

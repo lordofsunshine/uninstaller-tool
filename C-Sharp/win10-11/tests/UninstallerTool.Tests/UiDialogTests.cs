@@ -99,6 +99,23 @@ namespace UninstallerTool.Tests
                 check(preview.Title == "Folder preview \u2014 Dialog Probe", "dialog.preview.title");
                 preview.Close();
 
+                ThemeManager.Apply(Palette.Dark);
+                var darkLeftovers = new LeftoversDialog(leftovers);
+                darkLeftovers.Show();
+                darkLeftovers.UpdateLayout();
+                check(BackgroundOf(darkLeftovers) == Palette.Dark.Background, "theme.dark.leftovers.background");
+                check(BackgroundOf(Window.GetWindow(FindFirst<TextBlock>(darkLeftovers)) ?? darkLeftovers) == Palette.Dark.Background, "theme.dark.leftovers.content");
+                darkLeftovers.Close();
+
+                var darkPreview = new FilePreviewDialog(program);
+                darkPreview.Show();
+                darkPreview.UpdateLayout();
+                check(BackgroundOf(darkPreview) == Palette.Dark.Background, "theme.dark.preview.background");
+                darkPreview.Close();
+
+                ThemeManager.Apply(Palette.Light);
+                check(BackgroundOf(new FilePreviewDialog(program)) == Palette.Light.Background, "theme.light.preview.background");
+
                 var message = MessageDialog.Create(null, "Probe title", "Probe body", MessageResult.Yes, MessageResult.No);
                 message.Show();
                 message.UpdateLayout();
@@ -125,6 +142,32 @@ namespace UninstallerTool.Tests
 
                 application.Shutdown();
             }
+        }
+
+        private static Color BackgroundOf(Window window)
+        {
+            var brush = window == null ? null : window.Background as SolidColorBrush;
+            return brush == null ? default(Color) : brush.Color;
+        }
+
+        private static T FindFirst<T>(DependencyObject root) where T : DependencyObject
+        {
+            if (root is T match)
+            {
+                return match;
+            }
+
+            var count = VisualTreeHelper.GetChildrenCount(root);
+            for (var index = 0; index < count; index++)
+            {
+                var found = FindFirst<T>(VisualTreeHelper.GetChild(root, index));
+                if (found != null)
+                {
+                    return found;
+                }
+            }
+
+            return null;
         }
 
         private static bool ContainsText(DependencyObject root, string value)

@@ -2,6 +2,7 @@ using System;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using UninstallerTool.Infrastructure;
 
@@ -145,6 +146,8 @@ namespace UninstallerTool.Theme
             }
 
             ApplyWindowTheme(window);
+            window.Activated += (sender, args) => ApplyWindowTheme(window);
+            window.Dispatcher.BeginInvoke(new Action(() => ApplyWindowTheme(window)), DispatcherPriority.Loaded);
 
             EventHandler handler = (sender, args) => ApplyWindowTheme(window);
             ThemeChanged += handler;
@@ -153,6 +156,8 @@ namespace UninstallerTool.Theme
 
         private static void ApplyWindowTheme(Window window)
         {
+            window.Background = (Brush)Application.Current.Resources[BackgroundBrushKey];
+            window.Foreground = (Brush)Application.Current.Resources[TextBrushKey];
             var handle = new WindowInteropHelper(window).Handle;
             NativeMethods.SetDarkTitleBar(handle, IsDark);
         }

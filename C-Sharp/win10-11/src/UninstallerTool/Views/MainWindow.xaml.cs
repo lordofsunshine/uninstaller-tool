@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
@@ -28,6 +29,7 @@ namespace UninstallerTool.Views
         private bool _closing;
         private string _selectedKey = string.Empty;
         private UninstallWorkflow _workflow;
+        private UpdateInfo _update;
 
         public MainWindow()
         {
@@ -37,8 +39,7 @@ namespace UninstallerTool.Views
             ViewModel = new MainViewModel();
             DataContext = ViewModel;
 
-            var assembly = typeof(MainWindow).Assembly.GetName().Version;
-            VersionText.Text = "v" + (assembly?.ToString(3) ?? "1.0.0");
+            VersionText.Text = CurrentVersionText;
 
             _searchTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(SearchDelayMilliseconds) };
             _searchTimer.Tick += OnSearchTimerTick;
@@ -49,7 +50,7 @@ namespace UninstallerTool.Views
             _suppressUiEvents = false;
             ViewModel.SortMode = SortCombo.SelectedIndex;
 
-            ProgramList.ItemsSource = ViewModel.Programs;
+            ProgramList.ItemsSource = ViewModel.ProgramView;
             Details.PreviewRequested += (sender, args) => ShowFilePreview();
             Details.InfoRequested += (sender, args) => ShowSelectedInfo();
             ViewModel.PropertyChanged += OnViewModelPropertyChanged;
@@ -61,16 +62,68 @@ namespace UninstallerTool.Views
 
         public MainViewModel ViewModel { get; }
 
+        private static string CurrentVersionText
+        {
+            get
+            {
+                var version = typeof(MainWindow).Assembly.GetName().Version;
+                return "v" + (version == null ? "1.0.0" : version.ToString(3));
+            }
+        }
+
         private void OnLoaded(object sender, RoutedEventArgs e)
         {
             RestoreWindowSettings();
             WindowSizing.Fit(this);
             _ = RefreshAsync();
+            _ = CheckForUpdatesAsync();
+        }
+
+        private async System.Threading.Tasks.Task CheckForUpdatesAsync()
+        {
+            UpdateInfo info;
+            try
+            {
+                info = await System.Threading.Tasks.Task.Factory.StartNew(() => UpdateService.Check());
+            }
+            catch (Exception exception)
+            {
+                Log.Exception("Update check failed", exception);
+                return;
+            }
+
+            if (info == null)
+            {
+                return;
+            }
+
+            _update = info;
+            UpdateTitle.Text = "Update available: v" + info.Version;
+            UpdateSubtitle.Text = "You are using " + CurrentVersionText + ". Download the new version to update.";
+            UpdateBanner.Visibility = Visibility.Visible;
+        }
+
+        private void OnUpdateClick(object sender, RoutedEventArgs e)
+        {
+            var url = _update == null ? UpdateService.ReleasesPage : _update.DownloadUrl;
+            try
+            {
+                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            }
+            catch (Exception exception)
+            {
+                Log.Exception("Could not open the download page", exception);
+                MessageDialog.Show(
+                    this,
+                    "Could not open the download page",
+                    "Open this link in the browser:" + Environment.NewLine + Environment.NewLine + url,
+                    MessageResult.Ok);
+            }
         }
 
         private async System.Threading.Tasks.Task RefreshAsync(bool forceStore = false)
         {
-            if (ViewModel.IsLoading || ViewModel.IsBusy)
+            if (ViewModel.IsLoading || ViewModel.IsStoreLoading || ViewModel.IsBusy)
             {
                 return;
             }
@@ -85,7 +138,7 @@ namespace UninstallerTool.Views
             if (previousKey.Length > 0)
             {
                 var restored = ViewModel.FindByKey(previousKey);
-                if (restored != null && ViewModel.Programs.Contains(restored))
+                if (restored != null && ViewModel.ProgramView.Contains(restored))
                 {
                     ProgramList.SelectedItem = restored;
                     ProgramList.ScrollIntoView(restored);
@@ -180,13 +233,15 @@ namespace UninstallerTool.Views
 
         private void UpdateButtonStates()
         {
-            var idle = !ViewModel.IsLoading && !ViewModel.IsBusy;
+            var idle = !ViewModel.IsLoading && !ViewModel.IsStoreLoading && !ViewModel.IsBusy;
             RefreshButton.IsEnabled = idle;
             DiskButton.IsEnabled = idle;
             SortCombo.IsEnabled = idle;
-            SilentCheck.IsEnabled = !ViewModel.IsBusy;
+            SilentCheck.IsEnabled = idle;
             UninstallButton.IsEnabled = idle;
-            ProgramList.IsEnabled = !ViewModel.IsBusy;
+            ProgramList.IsEnabled = idle;
+            CancelOperationButton.Visibility = ViewModel.IsBusy ? Visibility.Visible : Visibility.Collapsed;
+            CancelOperationButton.IsEnabled = ViewModel.IsBusy;
         }
 
         private void OnSearchTextChanged(object sender, TextChangedEventArgs e)
@@ -213,7 +268,7 @@ namespace UninstallerTool.Views
             }
 
             var current = ViewModel.FindByKey(_selectedKey);
-            if (current != null && ViewModel.Programs.Contains(current))
+            if (current != null && ViewModel.ProgramView.Contains(current))
             {
                 if (!ReferenceEquals(ProgramList.SelectedItem, current))
                 {
@@ -333,9 +388,16 @@ namespace UninstallerTool.Views
             await UninstallAsync();
         }
 
+        private void OnCancelOperationClick(object sender, RoutedEventArgs e)
+        {
+            _workflow?.Cancel();
+            CancelOperationButton.IsEnabled = false;
+            ViewModel.SetStatusMessage("Cancellation requested. The current installer will be allowed to exit safely.");
+        }
+
         private async System.Threading.Tasks.Task UninstallAsync()
         {
-            if (ViewModel.IsLoading || ViewModel.IsBusy)
+            if (ViewModel.IsLoading || ViewModel.IsStoreLoading || ViewModel.IsBusy)
             {
                 return;
             }
@@ -374,7 +436,7 @@ namespace UninstallerTool.Views
                 return;
             }
 
-            var dialog = new DiskSpaceDialog(ViewModel.Programs.ToList()) { Owner = this };
+            var dialog = new DiskSpaceDialog(ViewModel.AllPrograms) { Owner = this };
             dialog.ShowDialog();
         }
 
@@ -439,7 +501,7 @@ namespace UninstallerTool.Views
         private async void OnMenuUninstallClick(object sender, RoutedEventArgs e)
         {
             var program = ProgramList.SelectedItem as ProgramEntry;
-            if (program == null || ViewModel.IsBusy || ViewModel.IsLoading)
+            if (program == null || ViewModel.IsBusy || ViewModel.IsLoading || ViewModel.IsStoreLoading)
             {
                 return;
             }

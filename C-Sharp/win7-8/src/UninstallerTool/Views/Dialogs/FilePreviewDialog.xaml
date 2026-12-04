@@ -11,7 +11,6 @@
     <Grid Margin="24">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
@@ -19,15 +18,22 @@
 
         <TextBlock Grid.Row="0" Text="Files in the program folder" Style="{StaticResource SectionTitleText}" />
 
-        <TextBlock Grid.Row="1"
-                   Text="Preview only. The program's own uninstaller decides what is actually removed."
-                   FontSize="12"
-                   TextWrapping="Wrap"
-                   Foreground="{DynamicResource TextSecondaryBrush}"
-                   Margin="0,6,0,0" />
-
-        <Grid Grid.Row="2" Margin="0,14,0,0">
-            <ListBox x:Name="FileList" Style="{StaticResource ListPanel}" Visibility="Collapsed" />
+        <Grid Grid.Row="1" Margin="0,14,0,0">
+            <ListBox x:Name="FileList"
+                     Style="{StaticResource ListPanel}"
+                     Visibility="Collapsed"
+                     ScrollViewer.CanContentScroll="True"
+                     VirtualizingPanel.IsVirtualizing="True"
+                     VirtualizingPanel.VirtualizationMode="Recycling">
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <TextBlock Text="{Binding}"
+                                   TextTrimming="CharacterEllipsis"
+                                   ToolTip="{Binding}"
+                                   FontSize="12" />
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
             <TextBlock x:Name="LoadingLabel"
                        Text="Scanning the program folder…"
                        FontSize="13"
@@ -38,7 +44,7 @@
                        TextAlignment="Center" />
         </Grid>
 
-        <Border Grid.Row="3" Background="{DynamicResource SurfaceBrush}" CornerRadius="12" Margin="0,14,0,0" Padding="16,10">
+        <Border Grid.Row="2" Background="{DynamicResource SurfaceBrush}" CornerRadius="12" Margin="0,14,0,0" Padding="16,10">
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
@@ -58,7 +64,7 @@
             </Grid>
         </Border>
 
-        <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+        <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
             <Button x:Name="CancelButton"
                     Content="Cancel scan"
                     Style="{StaticResource DialogButtonSecondary}"

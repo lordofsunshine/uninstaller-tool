@@ -21,12 +21,17 @@ namespace UninstallerTool.Views.Dialogs
         private readonly HashSet<string> _measured = new HashSet<string>(StringComparer.Ordinal);
         private CancellationTokenSource _measurement;
         private bool _closing;
+        private TextBlock _totalValue;
+        private TextBlock _programValue;
+        private TextBlock _unknownValue;
+        private readonly SizeCache _cache;
 
         public DiskSpaceDialog(IReadOnlyList<ProgramEntry> programs)
         {
             InitializeComponent();
             _programs = programs.ToList();
             _sizes = _programs.ToDictionary(item => item.Key, item => item.SizeBytes, StringComparer.Ordinal);
+            _cache = new SizeCache();
 
             BuildStatCards();
             RefreshLists();
@@ -37,18 +42,13 @@ namespace UninstallerTool.Views.Dialogs
 
         private void BuildStatCards()
         {
-            var total = _sizes.Values.Sum();
-            var unknown = _programs.Count(item => item.SizeBytes == 0);
-
-            AddCard("Total size", total > 0 ? Formatting.FormatSize(total) : "Unknown");
-            AddCard("Programs", _programs.Count.ToString());
-            if (unknown > 0)
-            {
-                AddCard("No size info", unknown.ToString());
-            }
+            _totalValue = AddCard("Total size", "Unknown");
+            _programValue = AddCard("Programs", _programs.Count.ToString());
+            _unknownValue = AddCard("No size info", _programs.Count.ToString());
+            UpdateStatCards();
         }
 
-        private void AddCard(string caption, string value)
+        private TextBlock AddCard(string caption, string value)
         {
             var card = new Border
             {
@@ -66,6 +66,7 @@ namespace UninstallerTool.Views.Dialogs
                 FontWeight = FontWeights.Bold,
                 Foreground = (Brush)FindResource(ThemeManager.PrimaryBrushKey)
             });
+            var valueBlock = (TextBlock)content.Children[0];
             content.Children.Add(new TextBlock
             {
                 Text = caption,
@@ -76,6 +77,15 @@ namespace UninstallerTool.Views.Dialogs
 
             card.Child = content;
             StatRow.Children.Add(card);
+            return valueBlock;
+        }
+
+        private void UpdateStatCards()
+        {
+            var known = _sizes.Values.Where(value => value > 0).ToList();
+            _totalValue.Text = known.Count > 0 ? Formatting.FormatSize(known.Sum()) : "Unknown";
+            _programValue.Text = _programs.Count.ToString();
+            _unknownValue.Text = (_programs.Count - _sizes.Count(pair => pair.Value > 0)).ToString();
         }
 
         private void RefreshLists()
@@ -121,12 +131,10 @@ namespace UninstallerTool.Views.Dialogs
 
         private async void StartMeasurement()
         {
-            var cache = new SizeCache();
             var candidates = _programs
                 .Where(item => item.SizeBytes == 0)
                 .Where(item => !item.IsStoreApp)
                 .Where(item => !string.IsNullOrWhiteSpace(item.InstallLocation))
-                .Where(item => cache.Get(item.InstallLocation) == null)
                 .ToList();
 
             if (candidates.Count == 0)
@@ -139,6 +147,7 @@ namespace UninstallerTool.Views.Dialogs
             var token = _measurement.Token;
             var total = candidates.Count;
             var measured = new Dictionary<string, long>(StringComparer.Ordinal);
+            var fresh = new HashSet<string>(StringComparer.Ordinal);
 
             try
             {
@@ -153,24 +162,34 @@ namespace UninstallerTool.Views.Dialogs
                             }
 
                             var program = candidates[index];
+                            var cached = _cache.Get(program.InstallLocation);
+                            if (cached.HasValue)
+                            {
+                                measured[program.Key] = cached.Value;
+                                continue;
+                            }
+
                             var position = index;
                             Dispatcher.Invoke(() =>
-                                MeasureLabel.Text = "Measuring folder sizes\u2026 " + (position + 1) + " of " + total + ": " + program.Name);
+                                MeasureLabel.Text = "Measuring folder sizes… " + (position + 1) + " of " + total + ": " + program.Name);
 
-                            var size = cache.Measure(program, () => token.IsCancellationRequested);
-                            if (size > 0)
+                            var size = _cache.Measure(program, () => token.IsCancellationRequested);
+                            if (!token.IsCancellationRequested && size > 0)
                             {
                                 measured[program.Key] = size;
+                                fresh.Add(program.Key);
                             }
                         }
 
-                        cache.Save();
+                        if (!token.IsCancellationRequested)
+                        {
+                            _cache.Save();
+                        }
                     },
                     token);
             }
             catch (OperationCanceledException)
             {
-                return;
             }
             catch (Exception exception)
             {
@@ -187,13 +206,19 @@ namespace UninstallerTool.Views.Dialogs
             foreach (var pair in measured)
             {
                 _sizes[pair.Key] = pair.Value;
-                _measured.Add(pair.Key);
+                if (fresh.Contains(pair.Key))
+                {
+                    _measured.Add(pair.Key);
+                }
             }
 
+            UpdateStatCards();
             RefreshLists();
-            MeasureLabel.Text = _measured.Count == 0
-                ? "Folder sizes are already up to date"
-                : "Folder sizes measured and cached";
+            MeasureLabel.Text = token.IsCancellationRequested
+                ? "Folder size measurement was cancelled"
+                : fresh.Count == 0
+                    ? "Folder sizes are already up to date"
+                    : "Folder sizes measured and cached";
         }
 
         private void OnCloseClick(object sender, RoutedEventArgs e)

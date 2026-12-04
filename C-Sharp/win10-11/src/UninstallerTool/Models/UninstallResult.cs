@@ -14,6 +14,12 @@ namespace UninstallerTool.Models
 
         public bool StillRunning { get; set; }
 
+        public bool AlreadyAbsent { get; set; }
+
+        public bool TimedOut { get; set; }
+
+        public bool Cancelled { get; set; }
+
         public string Message { get; set; } = string.Empty;
     }
 

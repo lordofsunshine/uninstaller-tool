@@ -48,15 +48,34 @@
         </ScrollViewer>
 
         <StackPanel Grid.Row="2">
-            <TextBlock Text="Uncheck items you want to keep. Registry keys are backed up as .reg files before removal."
+            <TextBlock x:Name="ReportSummary"
+                       Visibility="Collapsed"
+                       FontSize="12"
+                       TextWrapping="Wrap"
+                       Foreground="{DynamicResource TextSecondaryBrush}"
+                       Margin="0,8,0,0" />
+            <TextBlock x:Name="CloseHint"
+                       Text="As soon as the remaining items are cleaned up successfully, this window closes itself."
                        FontSize="12"
                        TextWrapping="Wrap"
                        Foreground="{DynamicResource TextSecondaryBrush}"
                        Margin="0,12,0,0" />
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+                <Button x:Name="ExportButton"
+                        Content="Export report"
+                        Visibility="Collapsed"
+                        Style="{StaticResource DialogButtonSecondary}"
+                        Click="OnExportClick" />
+                <Button x:Name="RestoreBackupsButton"
+                        Content="Restore registry backups"
+                        Visibility="Collapsed"
+                        Style="{StaticResource DialogButtonSecondary}"
+                        Margin="8,0,0,0"
+                        Click="OnRestoreBackupsClick" />
                 <Button x:Name="CancelButton"
                         Content="Cancel"
                         Style="{StaticResource DialogButtonSecondary}"
+                        Margin="8,0,0,0"
                         Click="OnCancelClick" />
                 <Button x:Name="RemoveButton"
                         Content="Remove selected"

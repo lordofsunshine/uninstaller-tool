@@ -54,7 +54,9 @@ namespace UninstallerTool.Views.Dialogs
 
         public static bool Confirm(Window owner, string title, string message, bool defaultYes = true)
         {
-            var result = Show(owner, title, message, MessageResult.Yes, MessageResult.No);
+            var result = defaultYes
+                ? Show(owner, title, message, MessageResult.No, MessageResult.Yes)
+                : Show(owner, title, message, MessageResult.Yes, MessageResult.No);
             return result == MessageResult.Yes;
         }
 
@@ -74,6 +76,8 @@ namespace UninstallerTool.Views.Dialogs
                 var control = new Button
                 {
                     Content = Label(button),
+                    IsDefault = button == primary,
+                    IsCancel = button == MessageResult.Cancel,
                     MinWidth = 86,
                     Margin = new Thickness(8, 0, 0, 0),
                     Style = (Style)FindResource(button == primary ? "PrimaryButton" : "SecondaryButton"),

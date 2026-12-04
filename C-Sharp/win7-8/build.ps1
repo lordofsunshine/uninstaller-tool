@@ -7,7 +7,7 @@ Set-StrictMode -Version Latest
 
 $root = $PSScriptRoot
 $framework = "net461"
-$version = "1.0.0"
+$version = (Get-Content -LiteralPath (Join-Path $root "..\VERSION") -Raw).Trim()
 $project = Join-Path $root "src\UninstallerTool\UninstallerTool.csproj"
 $tests = Join-Path $root "tests\UninstallerTool.Tests\UninstallerTool.Tests.csproj"
 $iss = Join-Path $root "installer\UninstallerTool.iss"
@@ -35,16 +35,48 @@ function Resolve-Dotnet {
 function Resolve-Iscc {
     foreach ($candidate in @(
         (Join-Path $env:LOCALAPPDATA "InnoSetup\ISCC.exe"),
+        (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
         "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
         "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
         "$env:ProgramFiles\Inno Setup 7\ISCC.exe"
     )) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
-            return $candidate
+        if (-not $candidate -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            continue
         }
+
+        $versionText = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($candidate).FileVersion
+        if ([string]::IsNullOrWhiteSpace($versionText) -or $versionText -eq "0.0.0.0") {
+            $versionText = [System.Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path ([System.IO.Path]::GetDirectoryName($candidate)) "unins000.exe")).ProductVersion
+        }
+        $parsedVersion = [version]'0.0'
+        if (-not [version]::TryParse($versionText, [ref]$parsedVersion) -or $parsedVersion -lt [version]'6.0') {
+            throw "Inno Setup 6.0 or later is required. Found: $versionText"
+        }
+
+        return $candidate
     }
 
-    throw "Inno Setup 6 was not found."
+    throw "Inno Setup 6.0 or later was not found."
+}
+
+function Sign-File {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $thumbprint = $env:UNINSTALLERTOOL_SIGN_CERT_THUMBPRINT
+    if ([string]::IsNullOrWhiteSpace($thumbprint)) {
+        Write-Warning "Code signing was skipped because UNINSTALLERTOOL_SIGN_CERT_THUMBPRINT is not configured."
+        return
+    }
+
+    $signTool = Get-Command signtool.exe -ErrorAction SilentlyContinue
+    if ($null -eq $signTool) {
+        throw "signtool.exe is required when code signing is enabled."
+    }
+
+    & $signTool.Source sign /sha1 $thumbprint /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 $Path
+    if ($LASTEXITCODE -ne 0) {
+        throw "Code signing failed for $Path."
+    }
 }
 
 $dotnet = Resolve-Dotnet
@@ -69,6 +101,9 @@ if (-not $SkipTests) {
     }
 }
 
+$builtExecutable = Join-Path $root "src\UninstallerTool\bin\Release\$framework\UninstallerTool.exe"
+Sign-File -Path $builtExecutable
+
 if (Test-Path -LiteralPath $appDir) {
     Remove-Item -LiteralPath $appDir -Recurse -Force
 }
@@ -81,7 +116,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $appDir "UninstallerTool.exe") -Path
 }
 
 $iscc = Resolve-Iscc
-& $iscc "/DAppVersion=$version" $iss | Out-Null
+& $iscc "/DAppVersion=$version" $iss
 if ($LASTEXITCODE -ne 0) {
     throw "The installer build failed."
 }
@@ -90,6 +125,8 @@ $installer = Join-Path $root "dist\$installerName"
 if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
     throw "The installer was not produced: $installer"
 }
+
+Sign-File -Path $installer
 
 $item = Get-Item -LiteralPath $installer
 $hash = Get-FileHash -LiteralPath $installer -Algorithm SHA256

@@ -96,7 +96,11 @@ namespace UninstallerTool.Infrastructure
 
             try
             {
-                File.WriteAllText(AppPaths.SettingsFile, builder.ToString(), new UTF8Encoding(false));
+                AtomicFile.Write(AppPaths.SettingsFile, stream =>
+                {
+                    var bytes = new UTF8Encoding(false).GetBytes(builder.ToString());
+                    stream.Write(bytes, 0, bytes.Length);
+                });
             }
             catch (IOException)
             {

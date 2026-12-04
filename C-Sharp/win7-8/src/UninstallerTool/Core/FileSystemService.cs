@@ -7,8 +7,39 @@ using UninstallerTool.Models;
 
 namespace UninstallerTool.Core
 {
+    internal enum FileRemovalStatus
+    {
+        Missing,
+        Removed,
+        Failed
+    }
+
+    internal sealed class FileRemovalOutcome
+    {
+        public FileRemovalOutcome(FileRemovalStatus status, string error = null)
+        {
+            Status = status;
+            Error = error ?? string.Empty;
+        }
+
+        public FileRemovalStatus Status { get; }
+
+        public string Error { get; }
+    }
+
     internal static class FileSystemService
     {
+        private sealed class ScannedFileComparer : IComparer<ScannedFile>
+        {
+            public int Compare(ScannedFile left, ScannedFile right)
+            {
+                var size = left.Size.CompareTo(right.Size);
+                return size != 0 ? size : StringComparer.OrdinalIgnoreCase.Compare(left.Path, right.Path);
+            }
+        }
+
+        private static readonly IComparer<ScannedFile> FileComparer = new ScannedFileComparer();
+
         public static IEnumerable<ScannedFile> IterFiles(string directory, Func<bool> cancelled)
         {
             if (!Safety.IsSafeProgramDirectory(directory))
@@ -21,39 +52,35 @@ namespace UninstallerTool.Core
 
             while (stack.Count > 0)
             {
-                var current = stack.Pop();
                 if (cancelled != null && cancelled())
                 {
                     yield break;
                 }
 
-                string[] entries;
-                try
-                {
-                    entries = Directory.GetFiles(current);
-                    var directories = Directory.GetDirectories(current);
-                    foreach (var child in directories)
-                    {
-                        if (!Safety.IsReparsePoint(child))
-                        {
-                            stack.Push(child);
-                        }
-                    }
-                }
-                catch (IOException)
-                {
-                    continue;
-                }
-                catch (UnauthorizedAccessException)
+                var current = stack.Pop();
+                if (Safety.IsReparsePoint(current))
                 {
                     continue;
                 }
 
-                foreach (var file in entries)
+                foreach (var child in EnumerateSafely(current, true))
+                {
+                    if (!Safety.IsReparsePoint(child))
+                    {
+                        stack.Push(child);
+                    }
+                }
+
+                foreach (var file in EnumerateSafely(current, false))
                 {
                     if (cancelled != null && cancelled())
                     {
                         yield break;
+                    }
+
+                    if (Safety.IsReparsePoint(file))
+                    {
+                        continue;
                     }
 
                     long size;
@@ -69,6 +96,10 @@ namespace UninstallerTool.Core
                     {
                         continue;
                     }
+                    catch (System.Security.SecurityException)
+                    {
+                        continue;
+                    }
 
                     yield return new ScannedFile(file, size);
                 }
@@ -78,25 +109,23 @@ namespace UninstallerTool.Core
         public static FileScan ScanDirectory(string directory, int topN, Func<bool> cancelled)
         {
             var result = new FileScan();
-            if (!Safety.IsSafeProgramDirectory(directory))
+            if (!Safety.IsSafeProgramDirectory(directory) || topN <= 0)
             {
                 return result;
             }
 
             var absolute = Safety.AbsolutePath(directory);
             result.Directories.Add(absolute);
+            var topFiles = new SortedSet<ScannedFile>(FileComparer);
 
             foreach (var file in IterFiles(directory, cancelled))
             {
                 result.TotalCount++;
                 result.TotalSize += file.Size;
-                result.Files.Add(file);
+                AddTopFile(topFiles, file, topN);
             }
 
-            result.Files = result.Files
-                .OrderByDescending(item => item.Size)
-                .Take(topN)
-                .ToList();
+            result.Files = topFiles.Reverse().ToList();
             result.Truncated = result.TotalCount > topN;
             result.Cancelled = cancelled != null && cancelled();
             return result;
@@ -105,22 +134,26 @@ namespace UninstallerTool.Core
         public static FileScan MergeScans(IEnumerable<FileScan> scans, int topN)
         {
             var merged = new FileScan();
-            var files = new List<ScannedFile>();
+            if (topN <= 0)
+            {
+                return merged;
+            }
 
-            foreach (var scan in scans)
+            var topFiles = new SortedSet<ScannedFile>(FileComparer);
+            foreach (var scan in scans ?? Enumerable.Empty<FileScan>())
             {
                 merged.TotalCount += scan.TotalCount;
                 merged.TotalSize += scan.TotalSize;
                 merged.Directories.AddRange(scan.Directories);
                 merged.Truncated |= scan.Truncated;
                 merged.Cancelled |= scan.Cancelled;
-                files.AddRange(scan.Files);
+                foreach (var file in scan.Files)
+                {
+                    AddTopFile(topFiles, file, topN);
+                }
             }
 
-            merged.Files = files
-                .OrderByDescending(item => item.Size)
-                .Take(topN)
-                .ToList();
+            merged.Files = topFiles.Reverse().ToList();
             merged.Truncated |= merged.TotalCount > topN;
             return merged;
         }
@@ -137,21 +170,7 @@ namespace UninstallerTool.Core
             var matches = new List<string>();
             foreach (var location in Safety.ProgramRoots())
             {
-                string[] children;
-                try
-                {
-                    children = Directory.GetDirectories(location);
-                }
-                catch (IOException)
-                {
-                    continue;
-                }
-                catch (UnauthorizedAccessException)
-                {
-                    continue;
-                }
-
-                foreach (var child in children)
+                foreach (var child in EnumerateSafely(location, true))
                 {
                     if (Safety.IsReparsePoint(child))
                     {
@@ -170,28 +189,19 @@ namespace UninstallerTool.Core
                         continue;
                     }
 
-                    string[] grandchildren;
-                    try
+                    foreach (var grandchild in EnumerateSafely(child, true))
                     {
-                        grandchildren = Directory.GetDirectories(child);
+                        if (!Safety.IsReparsePoint(grandchild) &&
+                            Formatting.NormalizeName(Path.GetFileName(grandchild)) == name)
+                        {
+                            matches.Add(grandchild);
+                        }
                     }
-                    catch (IOException)
-                    {
-                        continue;
-                    }
-                    catch (UnauthorizedAccessException)
-                    {
-                        continue;
-                    }
-
-                    matches.AddRange(grandchildren
-                        .Where(item => !Safety.IsReparsePoint(item))
-                        .Where(item => Formatting.NormalizeName(Path.GetFileName(item)) == name));
                 }
             }
 
             var result = new List<string>();
-            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var match in matches)
             {
                 var normalized = Safety.NormalizePath(match);
@@ -213,9 +223,8 @@ namespace UninstallerTool.Core
                 return ScanDirectory(program.InstallLocation, topN, cancelled);
             }
 
-            var directories = FindProgramDirectories(program.Name, program.Publisher);
             var scans = new List<FileScan>();
-            foreach (var directory in directories)
+            foreach (var directory in FindProgramDirectories(program.Name, program.Publisher))
             {
                 if (cancelled != null && cancelled())
                 {
@@ -246,70 +255,251 @@ namespace UninstallerTool.Core
 
         public static long DirectoryStamp(string directory)
         {
-            try
-            {
-                return Directory.GetLastWriteTimeUtc(directory).Ticks;
-            }
-            catch (IOException)
+            var root = Safety.NormalizePath(directory);
+            if (root.Length == 0 || !Directory.Exists(root) || Safety.IsReparsePoint(root))
             {
                 return 0;
             }
-            catch (UnauthorizedAccessException)
+
+            unchecked
             {
-                return 0;
+                long hash = 1469598103934665603L;
+                var stack = new Stack<string>();
+                stack.Push(root);
+                var visited = 0;
+
+                while (stack.Count > 0)
+                {
+                    var current = stack.Pop();
+                    if (++visited > 20000 || Safety.IsReparsePoint(current))
+                    {
+                        return 0;
+                    }
+
+                    DateTime modified;
+                    try
+                    {
+                        modified = Directory.GetLastWriteTimeUtc(current);
+                    }
+                    catch (IOException)
+                    {
+                        return 0;
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        return 0;
+                    }
+                    catch (System.Security.SecurityException)
+                    {
+                        return 0;
+                    }
+
+                    hash = Mix(hash, current);
+                    hash = (hash ^ modified.Ticks) * 1099511628211L;
+
+                    IEnumerator<string> files = null;
+                    try
+                    {
+                        files = Directory.EnumerateFiles(current).GetEnumerator();
+                    }
+                    catch (IOException)
+                    {
+                        return 0;
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        return 0;
+                    }
+                    catch (System.Security.SecurityException)
+                    {
+                        return 0;
+                    }
+
+                    using (files)
+                    {
+                        while (true)
+                        {
+                            bool moved;
+                            string file = null;
+                            try
+                            {
+                                moved = files.MoveNext();
+                                if (moved)
+                                {
+                                    file = files.Current;
+                                }
+                            }
+                            catch (IOException)
+                            {
+                                return 0;
+                            }
+                            catch (UnauthorizedAccessException)
+                            {
+                                return 0;
+                            }
+                            catch (System.Security.SecurityException)
+                            {
+                                return 0;
+                            }
+
+                            if (!moved)
+                            {
+                                break;
+                            }
+
+                            if (Safety.IsReparsePoint(file))
+                            {
+                                continue;
+                            }
+
+                            try
+                            {
+                                var info = new FileInfo(file);
+                                hash = Mix(hash, file);
+                                hash = (hash ^ info.Length) * 1099511628211L;
+                                hash = (hash ^ info.LastWriteTimeUtc.Ticks) * 1099511628211L;
+                            }
+                            catch (IOException)
+                            {
+                                return 0;
+                            }
+                            catch (UnauthorizedAccessException)
+                            {
+                                return 0;
+                            }
+                            catch (System.Security.SecurityException)
+                            {
+                                return 0;
+                            }
+                        }
+                    }
+
+                    IEnumerator<string> directories = null;
+                    try
+                    {
+                        directories = Directory.EnumerateDirectories(current).GetEnumerator();
+                    }
+                    catch (IOException)
+                    {
+                        return 0;
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        return 0;
+                    }
+                    catch (System.Security.SecurityException)
+                    {
+                        return 0;
+                    }
+
+                    using (directories)
+                    {
+                        while (true)
+                        {
+                            bool moved;
+                            string child = null;
+                            try
+                            {
+                                moved = directories.MoveNext();
+                                if (moved)
+                                {
+                                    child = directories.Current;
+                                }
+                            }
+                            catch (IOException)
+                            {
+                                return 0;
+                            }
+                            catch (UnauthorizedAccessException)
+                            {
+                                return 0;
+                            }
+                            catch (System.Security.SecurityException)
+                            {
+                                return 0;
+                            }
+
+                            if (!moved)
+                            {
+                                break;
+                            }
+
+                            if (Safety.IsReparsePoint(child))
+                            {
+                                continue;
+                            }
+
+                            stack.Push(child);
+                        }
+                    }
+                }
+
+                return hash == 0 ? 1 : hash;
             }
         }
 
-        public static bool RemoveFile(string path)
+        public static FileRemovalOutcome RemoveFile(string path)
         {
             if (!File.Exists(path) && !Directory.Exists(path))
             {
-                return false;
+                return new FileRemovalOutcome(FileRemovalStatus.Missing);
             }
 
             if (Safety.IsReparsePoint(path))
             {
-                DeleteLink(path);
-                return false;
+                try
+                {
+                    DeleteLink(path);
+                    return Exists(path)
+                        ? new FileRemovalOutcome(FileRemovalStatus.Failed, "The reparse point still exists after deletion")
+                        : new FileRemovalOutcome(FileRemovalStatus.Removed);
+                }
+                catch (Exception exception) when (exception is IOException ||
+                                                 exception is UnauthorizedAccessException ||
+                                                 exception is System.Security.SecurityException)
+                {
+                    return new FileRemovalOutcome(FileRemovalStatus.Failed, exception.Message);
+                }
             }
 
             try
             {
-                File.Delete(path);
-                return false;
+                if (!NativeMethods.SendToRecycleBin(path))
+                {
+                    return new FileRemovalOutcome(
+                        FileRemovalStatus.Failed,
+                        "The file could not be moved to the Recycle Bin; it was left in place");
+                }
+
+                return Exists(path)
+                    ? new FileRemovalOutcome(FileRemovalStatus.Failed, "The file still exists after being sent to the Recycle Bin")
+                    : new FileRemovalOutcome(FileRemovalStatus.Removed);
             }
-            catch (FileNotFoundException)
+            catch (Exception exception) when (exception is IOException ||
+                                             exception is UnauthorizedAccessException ||
+                                             exception is System.ComponentModel.Win32Exception ||
+                                             exception is System.Security.SecurityException ||
+                                             exception is ArgumentException ||
+                                             exception is NotSupportedException)
             {
-                return false;
-            }
-            catch (DirectoryNotFoundException)
-            {
-                return false;
-            }
-            catch (IOException)
-            {
-                return RetryRemove(path);
-            }
-            catch (UnauthorizedAccessException)
-            {
-                return RetryRemove(path);
+                return new FileRemovalOutcome(FileRemovalStatus.Failed, exception.Message);
             }
         }
 
-        public static (bool Removed, int Scheduled, List<string> Errors) RemoveTree(string path)
+        public static (bool Removed, List<string> Errors) RemoveTree(string path)
         {
             var errors = new List<string>();
-            var scheduled = 0;
-            var removed = RemoveTreeInner(path, errors, ref scheduled, new HashSet<string>(StringComparer.Ordinal));
-            return (removed, scheduled, errors);
+            var removed = RemoveTreeInner(path, errors);
+            return (removed, errors);
         }
 
-        private static bool RemoveTreeInner(string path, List<string> errors, ref int scheduled, HashSet<string> visited)
+        private static bool RemoveTreeInner(string path, List<string> errors)
         {
             var normalized = Safety.NormalizePath(path);
-            if (normalized.Length == 0 || !visited.Add(normalized))
+            if (normalized.Length == 0)
             {
-                return true;
+                errors.Add(path + ": invalid path");
+                return false;
             }
 
             if (!File.Exists(normalized) && !Directory.Exists(normalized))
@@ -319,125 +509,194 @@ namespace UninstallerTool.Core
 
             if (Safety.IsReparsePoint(normalized))
             {
-                try
+                var linkResult = RemoveFile(normalized);
+                if (linkResult.Status == FileRemovalStatus.Failed)
                 {
-                    DeleteLink(normalized);
-                    return true;
-                }
-                catch (IOException exception)
-                {
-                    errors.Add(path + ": " + exception.Message);
+                    errors.Add(path + ": " + linkResult.Error);
                     return false;
                 }
-                catch (UnauthorizedAccessException exception)
-                {
-                    errors.Add(path + ": " + exception.Message);
-                    return false;
-                }
+
+                return true;
             }
 
             if (File.Exists(normalized))
             {
-                try
+                var fileResult = RemoveFile(normalized);
+                if (fileResult.Status == FileRemovalStatus.Failed)
                 {
-                    if (RemoveFile(normalized))
-                    {
-                        scheduled++;
-                        return false;
-                    }
+                    errors.Add(path + ": " + fileResult.Error);
+                    return false;
+                }
 
-                    return true;
-                }
-                catch (IOException exception)
-                {
-                    errors.Add(path + ": " + exception.Message);
-                    return false;
-                }
-                catch (UnauthorizedAccessException exception)
-                {
-                    errors.Add(path + ": " + exception.Message);
-                    return false;
-                }
+                return true;
             }
 
             var removed = true;
-            string[] children;
+            IEnumerator<string> enumerator = null;
             try
             {
-                children = Directory.GetFileSystemEntries(normalized);
+                enumerator = Directory.EnumerateFileSystemEntries(normalized).GetEnumerator();
+                while (true)
+                {
+                    bool moved;
+                    string child = null;
+                    try
+                    {
+                        moved = enumerator.MoveNext();
+                        if (moved)
+                        {
+                            child = enumerator.Current;
+                        }
+                    }
+                    catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException || exception is System.Security.SecurityException)
+                    {
+                        errors.Add(path + ": " + exception.Message);
+                        removed = false;
+                        break;
+                    }
+
+                    if (!moved)
+                    {
+                        break;
+                    }
+
+                    if (!RemoveTreeInner(child, errors))
+                    {
+                        removed = false;
+                    }
+                }
+            }
+            catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException || exception is System.Security.SecurityException)
+            {
+                errors.Add(path + ": " + exception.Message);
+                return false;
+            }
+            finally
+            {
+                enumerator?.Dispose();
+            }
+
+            if (!removed)
+            {
+                return false;
+            }
+
+            if (Safety.IsReparsePoint(normalized))
+            {
+                var linkResult = RemoveFile(normalized);
+                if (linkResult.Status == FileRemovalStatus.Failed)
+                {
+                    errors.Add(path + ": " + linkResult.Error);
+                    return false;
+                }
+
+                return linkResult.Status == FileRemovalStatus.Removed || linkResult.Status == FileRemovalStatus.Missing;
+            }
+
+            try
+            {
+                if (!NativeMethods.SendToRecycleBin(normalized))
+                {
+                    errors.Add(path + ": directory could not be moved to the Recycle Bin and was left in place");
+                    return false;
+                }
+
+                return !Directory.Exists(normalized) && !File.Exists(normalized);
             }
             catch (DirectoryNotFoundException)
             {
                 return true;
             }
-            catch (IOException exception)
+            catch (Exception exception) when (exception is IOException ||
+                                             exception is UnauthorizedAccessException ||
+                                             exception is System.Security.SecurityException ||
+                                             exception is ArgumentException ||
+                                             exception is NotSupportedException)
             {
-                errors.Add(path + ": " + exception.Message);
-                return false;
-            }
-            catch (UnauthorizedAccessException exception)
-            {
-                errors.Add(path + ": " + exception.Message);
-                return false;
-            }
-
-            foreach (var child in children)
-            {
-                if (!RemoveTreeInner(child, errors, ref scheduled, visited))
-                {
-                    removed = false;
-                }
-            }
-
-            try
-            {
-                Directory.Delete(normalized, false);
-                return removed;
-            }
-            catch (DirectoryNotFoundException)
-            {
-                return removed;
-            }
-            catch (IOException)
-            {
-                if (NativeMethods.ScheduleDelete(normalized))
-                {
-                    scheduled++;
-                }
-
-                return false;
-            }
-            catch (UnauthorizedAccessException)
-            {
-                if (NativeMethods.ScheduleDelete(normalized))
-                {
-                    scheduled++;
-                }
-
+                errors.Add(path + ": " + exception.Message + "; directory was left in place");
                 return false;
             }
         }
 
-        private static bool RetryRemove(string path)
+        private static IEnumerable<string> EnumerateSafely(string directory, bool directories)
         {
+            IEnumerator<string> enumerator = null;
             try
             {
-                File.SetAttributes(path, FileAttributes.Normal);
-                File.Delete(path);
-                return false;
+                var source = directories
+                    ? Directory.EnumerateDirectories(directory)
+                    : Directory.EnumerateFiles(directory);
+                enumerator = source.GetEnumerator();
             }
-            catch (FileNotFoundException)
+            catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException || exception is System.Security.SecurityException)
             {
-                return false;
+                enumerator = null;
             }
-            catch (IOException)
+
+            if (enumerator == null)
             {
-                return NativeMethods.ScheduleDelete(path);
+                yield break;
             }
-            catch (UnauthorizedAccessException)
+
+            try
             {
-                return NativeMethods.ScheduleDelete(path);
+                while (true)
+                {
+                    bool moved = false;
+                    bool failed = false;
+                    string current = null;
+                    try
+                    {
+                        moved = enumerator.MoveNext();
+                        if (moved)
+                        {
+                            current = enumerator.Current;
+                        }
+                    }
+                    catch (Exception exception) when (exception is IOException || exception is UnauthorizedAccessException || exception is System.Security.SecurityException)
+                    {
+                        failed = true;
+                    }
+
+                    if (failed || !moved)
+                    {
+                        yield break;
+                    }
+
+                    yield return current;
+                }
             }
+            finally
+            {
+                enumerator.Dispose();
+            }
+        }
+
+        private static void AddTopFile(SortedSet<ScannedFile> files, ScannedFile candidate, int limit)
+        {
+            files.Add(candidate);
+            if (files.Count > limit)
+            {
+                files.Remove(files.Min);
+            }
+        }
+
+        private static long Mix(long hash, string value)
+        {
+            unchecked
+            {
+                foreach (var character in value)
+                {
+                    hash = (hash ^ character) * 1099511628211L;
+                }
+
+                return hash;
+            }
+        }
+
+        private static bool Exists(string path)
+        {
+            return File.Exists(path) || Directory.Exists(path);
         }
 
         private static void DeleteLink(string path)

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using UninstallerTool.Infrastructure;
 using UninstallerTool.Models;
 
@@ -11,19 +12,25 @@ namespace UninstallerTool.Core
         public static RemovalResult RemoveLeftovers(Leftovers leftovers, string backupDirectory = null)
         {
             var result = new RemovalResult();
-            var roots = Safety.RemovalRoots();
+            if (leftovers == null)
+            {
+                result.Errors.Add("No cleanup selection was provided");
+                return result;
+            }
 
-            foreach (var path in leftovers.Files)
+            var roots = Safety.RemovalRoots();
+            var selectedFiles = leftovers.Files ?? new List<string>();
+            result.LockingProcesses.AddRange(RestartManagerService.GetLockingProcesses(selectedFiles));
+            foreach (var path in selectedFiles)
             {
                 RemovePath(path, roots, result);
             }
 
-            if (leftovers.Registry.Count > 0)
+            if (leftovers.Registry != null && leftovers.Registry.Count > 0)
             {
                 var directory = string.IsNullOrWhiteSpace(backupDirectory)
                     ? AppPaths.BackupDirectory
                     : backupDirectory;
-
                 foreach (var entry in leftovers.Registry)
                 {
                     RemoveRegistryEntry(entry, result, directory);
@@ -31,11 +38,10 @@ namespace UninstallerTool.Core
             }
 
             Log.Info(string.Format(
-                "Removal finished: {0} files, {1} registry keys, {2} scheduled",
+                "Removal finished: {0} file locations, {1} registry keys, {2} errors",
                 result.RemovedFiles,
                 result.RemovedRegistry,
-                result.ScheduledFiles));
-
+                result.Errors.Count));
             return result;
         }
 
@@ -44,6 +50,7 @@ namespace UninstallerTool.Core
             var normalized = Safety.NormalizePath(path);
             if (normalized.Length == 0)
             {
+                result.Errors.Add("Skipped invalid path: " + path);
                 return;
             }
 
@@ -59,71 +66,35 @@ namespace UninstallerTool.Core
                 return;
             }
 
-            if (Safety.IsReparsePoint(normalized))
+            if (Directory.Exists(normalized) && !Safety.IsReparsePoint(normalized))
             {
-                try
-                {
-                    if (FileSystemService.RemoveFile(normalized))
-                    {
-                        result.ScheduledFiles++;
-                    }
-                    else
-                    {
-                        result.RemovedFiles++;
-                    }
-                }
-                catch (IOException exception)
-                {
-                    result.Errors.Add("Could not remove " + path + ": " + exception.Message);
-                }
-                catch (UnauthorizedAccessException exception)
-                {
-                    result.Errors.Add("Could not remove " + path + ": " + exception.Message);
-                }
-
-                return;
-            }
-
-            if (Directory.Exists(normalized))
-            {
-                var (removed, scheduled, errors) = FileSystemService.RemoveTree(normalized);
-                if (removed)
+                var tree = FileSystemService.RemoveTree(normalized);
+                if (tree.Removed)
                 {
                     result.RemovedFiles++;
                 }
 
-                result.ScheduledFiles += scheduled;
-                result.Errors.AddRange(errors);
+                result.Errors.AddRange(tree.Errors);
                 return;
             }
 
-            try
+            var outcome = FileSystemService.RemoveFile(normalized);
+            switch (outcome.Status)
             {
-                if (FileSystemService.RemoveFile(normalized))
-                {
-                    result.ScheduledFiles++;
-                }
-                else
-                {
+                case FileRemovalStatus.Removed:
                     result.RemovedFiles++;
-                }
-            }
-            catch (IOException exception)
-            {
-                result.Errors.Add("Could not remove " + path + ": " + exception.Message);
-            }
-            catch (UnauthorizedAccessException exception)
-            {
-                result.Errors.Add("Could not remove " + path + ": " + exception.Message);
+                    break;
+                case FileRemovalStatus.Failed:
+                    result.Errors.Add("Could not remove " + path + ": " + outcome.Error);
+                    break;
             }
         }
 
         private static void RemoveRegistryEntry(RegistryEntry entry, RemovalResult result, string directory)
         {
-            if (!RegistrySnapshot.IsSafeEntry(entry))
+            if (entry == null || !RegistrySnapshot.IsSafeEntry(entry))
             {
-                result.Errors.Add("Skipped unsafe registry key: " + entry.Path);
-                Log.Warn("Skipped unsafe registry key: " + entry.Path);
+                result.Errors.Add("Skipped unsafe registry key: " + (entry == null ? "(null)" : entry.Path));
                 return;
             }
 
@@ -138,6 +109,11 @@ namespace UninstallerTool.Core
                 return;
             }
             catch (UnauthorizedAccessException exception)
+            {
+                result.Errors.Add("Could not back up " + entry.Path + ": " + exception.Message);
+                return;
+            }
+            catch (System.Security.SecurityException exception)
             {
                 result.Errors.Add("Could not back up " + entry.Path + ": " + exception.Message);
                 return;
@@ -171,16 +147,9 @@ namespace UninstallerTool.Core
         public static List<string> FilterRemovable(IEnumerable<string> files)
         {
             var roots = Safety.RemovalRoots();
-            var result = new List<string>();
-            foreach (var file in files)
-            {
-                if (Safety.IsSafeRemovalPath(file, roots))
-                {
-                    result.Add(file);
-                }
-            }
-
-            return result;
+            return (files ?? Enumerable.Empty<string>())
+                .Where(file => Safety.IsSafeRemovalPath(file, roots))
+                .ToList();
         }
     }
 }

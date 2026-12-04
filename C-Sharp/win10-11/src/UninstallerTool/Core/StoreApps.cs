@@ -21,6 +21,19 @@ namespace UninstallerTool.Core
 
         private static readonly Regex GuidLike = new Regex(@"^[0-9a-fA-F-]{10,}$", RegexOptions.Compiled);
         private static readonly Regex PackageHash = new Regex(@"^[0-9a-fA-F-]{8,}$", RegexOptions.Compiled);
+        private static readonly Regex PackageFullNamePattern = new Regex(
+            @"^(?<name>[A-Za-z0-9][A-Za-z0-9.-]*)_(?<version>\d+(?:\.\d+){3})_(?<architecture>x86|x64|arm|arm64|neutral)_(?<resource>[A-Za-z0-9.-]*)_(?<publisher>[A-Za-z0-9]{13})$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly HashSet<string> ProtectedPackages = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Microsoft.WindowsStore",
+            "Microsoft.SecHealthUI",
+            "Microsoft.Windows.CloudExperienceHost",
+            "Microsoft.Windows.ShellExperienceHost",
+            "Microsoft.AAD.BrokerPlugin",
+            "Microsoft.AccountsControl",
+            "Microsoft.LockApp"
+        };
         private static readonly Regex ManifestIdentity = new Regex(@"<Identity\b[^>]*\bPublisher=""(?<value>[^""]*)""", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex ManifestFramework = new Regex(@"<Framework>\s*true\s*</Framework>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex ManifestPublisher = new Regex(@"<PublisherDisplayName>(?<value>.*?)</PublisherDisplayName>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -88,13 +101,14 @@ namespace UninstallerTool.Core
 
         private static ProgramEntry ReadPackage(RegistryKey packageKey, string fullName)
         {
-            var parts = (fullName ?? string.Empty).Split('_');
-            if (parts.Length < 5 || parts[0].Length == 0 || parts[1].Length == 0)
+            if (!IsValidPackageFullName(fullName))
             {
                 return null;
             }
 
-            if (parts[3].Length > 0 || string.Equals(parts[4], SystemPublisher, StringComparison.OrdinalIgnoreCase))
+            var parts = fullName.Split('_');
+            if (parts[3].Length > 0 || string.Equals(parts[4], SystemPublisher, StringComparison.OrdinalIgnoreCase) ||
+                ProtectedPackages.Contains(parts[0]))
             {
                 return null;
             }
@@ -287,34 +301,31 @@ namespace UninstallerTool.Core
             var payload = new StoreCacheDto
             {
                 SavedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
-                Programs = programs.Select(ProgramDto.FromProgram).ToArray()
+                Programs = (programs ?? Enumerable.Empty<ProgramEntry>())
+                    .Where(item => item != null && IsValidPackageFullName(item.PackageFullName))
+                    .Select(ProgramDto.FromProgram)
+                    .ToArray()
             };
 
-            var temporary = AppPaths.StoreCacheFile + ".tmp";
             try
             {
-                using (var stream = File.Create(temporary))
+                AtomicFile.Write(AppPaths.StoreCacheFile, stream =>
                 {
                     var serializer = new DataContractJsonSerializer(typeof(StoreCacheDto));
                     serializer.WriteObject(stream, payload);
-                }
-
-                if (File.Exists(AppPaths.StoreCacheFile))
-                {
-                    File.Delete(AppPaths.StoreCacheFile);
-                }
-
-                File.Move(temporary, AppPaths.StoreCacheFile);
+                });
             }
             catch (IOException exception)
             {
                 Log.Warn("Could not save the Store cache: " + exception.Message);
-                TryDelete(temporary);
             }
             catch (UnauthorizedAccessException exception)
             {
                 Log.Warn("Could not save the Store cache: " + exception.Message);
-                TryDelete(temporary);
+            }
+            catch (System.Runtime.Serialization.SerializationException exception)
+            {
+                Log.Warn("Could not save the Store cache: " + exception.Message);
             }
         }
 
@@ -349,7 +360,8 @@ namespace UninstallerTool.Core
                 var fresh = payload.SavedAt > 0 && now - payload.SavedAt < CacheLifetimeSeconds;
                 var programs = payload.Programs
                     .Select(item => item.ToProgram())
-                    .Where(item => item.Name.Length > 0 && item.PackageFullName.Length > 0)
+                    .Where(item => item.Name.Length > 0 && IsValidPackageFullName(item.PackageFullName) &&
+                                   !ProtectedPackages.Contains(item.PackageFullName.Split('_')[0]))
                     .OrderBy(item => item.Name, StringComparer.OrdinalIgnoreCase)
                     .ToList();
 
@@ -369,12 +381,32 @@ namespace UninstallerTool.Core
             }
         }
 
+        public static bool IsValidPackageFullName(string packageFullName)
+        {
+            return !string.IsNullOrWhiteSpace(packageFullName) && PackageFullNamePattern.IsMatch(packageFullName);
+        }
+
         public static string BuildRemovalScript(string packageFullName)
         {
-            var escaped = (packageFullName ?? string.Empty).Replace("'", "''");
-            return "$ErrorActionPreference='Stop'\r\n" +
-                   "try { Remove-AppxPackage -Package '" + escaped + "' } " +
-                   "catch { Write-Error $_; exit 1 }\r\n";
+            if (!IsValidPackageFullName(packageFullName))
+            {
+                throw new ArgumentException("Invalid Store package identity", nameof(packageFullName));
+            }
+
+            var encoded = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(packageFullName));
+            return "$ErrorActionPreference = 'Stop'\r\n" +
+                   "$package = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + encoded + "'))\r\n" +
+                   "try {\r\n" +
+                   "  $installed = @(Get-AppxPackage | Where-Object { $_.PackageFullName -ceq $package })\r\n" +
+                   "  if ($installed.Count -eq 0) { exit 0 }\r\n" +
+                   "  Remove-AppxPackage -Package $package -ErrorAction Stop\r\n" +
+                   "  for ($attempt = 0; $attempt -lt 20; $attempt++) {\r\n" +
+                   "    Start-Sleep -Milliseconds 250\r\n" +
+                   "    $remaining = @(Get-AppxPackage | Where-Object { $_.PackageFullName -ceq $package })\r\n" +
+                   "    if ($remaining.Count -eq 0) { exit 0 }\r\n" +
+                   "  }\r\n" +
+                   "  throw 'The package is still registered after removal.'\r\n" +
+                   "} catch { Write-Error $_; exit 1 }\r\n";
         }
 
         private static string CleanPublisher(string raw)

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using UninstallerTool.Infrastructure;
 using UninstallerTool.Models;
 
@@ -10,11 +11,16 @@ namespace UninstallerTool.Core
 {
     internal static class LeftoverSearch
     {
+        private static readonly Regex VersionSuffix = new Regex(
+            @"^[\s._(-]+(?:v(?:ersion)?\s*)?\d+(?:[._-]\d+)*(?:\s*\([^)]*\))?$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
         public static Leftovers Search(
             ProgramEntry program,
             RegistrySnapshot snapshot,
             double budgetSeconds,
-            Func<bool> cancelled)
+            Func<bool> cancelled,
+            IEnumerable<ProgramEntry> protectedPrograms = null)
         {
             var result = new Leftovers
             {
@@ -31,6 +37,21 @@ namespace UninstallerTool.Core
 
             var clock = Stopwatch.StartNew();
             var files = new List<string>();
+            var otherPrograms = (protectedPrograms ?? Enumerable.Empty<ProgramEntry>())
+                .Where(item => !string.Equals(item.Key, program.Key, StringComparison.Ordinal))
+                .ToList();
+            var protectedPaths = otherPrograms
+                .SelectMany(ProcessService.ProgramPaths)
+                .Where(item => item.Length > 0)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var installLocation = Safety.ExpandPath(program.InstallLocation);
+            if (Directory.Exists(installLocation) &&
+                Safety.IsSafeRemovalPath(installLocation, Safety.RemovalRoots()))
+            {
+                files.Add(Safety.AbsolutePath(installLocation));
+            }
 
             bool ShouldStop()
             {
@@ -39,9 +60,8 @@ namespace UninstallerTool.Core
 
             if (program.PackageFamily.Length > 0)
             {
-                var packages = Path.Combine(
-                    Environment.GetEnvironmentVariable("LOCALAPPDATA") ?? string.Empty,
-                    "Packages");
+                var packagesRoot = Safety.LocalAppDataDirectory;
+                var packages = packagesRoot.Length == 0 ? string.Empty : Path.Combine(packagesRoot, "Packages");
                 var candidate = Path.Combine(packages, program.PackageFamily);
                 if (Directory.Exists(candidate) && Safety.IsSafeRemovalPath(candidate, Safety.RemovalRoots()))
                 {
@@ -57,7 +77,7 @@ namespace UninstallerTool.Core
                     break;
                 }
 
-                if (CollectFromRoot(location, targetName, targetPublisher, files, ShouldStop))
+                if (CollectFromRoot(location, targetName, program.Name, targetPublisher, files, ShouldStop))
                 {
                     result.TimedOut = true;
                     break;
@@ -84,17 +104,26 @@ namespace UninstallerTool.Core
                     continue;
                 }
 
+                if (protectedPaths.Any(other => Safety.IsWithin(normalized, other) || Safety.IsWithin(other, normalized)))
+                {
+                    result.SearchErrors.Add("Skipped a path that overlaps another installed program: " + normalized);
+                    continue;
+                }
+
                 unique.Add(Safety.AbsolutePath(path));
             }
 
             unique.Sort(StringComparer.OrdinalIgnoreCase);
             result.Files = unique;
 
-            if (snapshot != null && !result.TimedOut)
+            if (snapshot != null)
             {
                 result.Registry = snapshot
                     .Find(program.Name, program.Publisher)
                     .Where(RegistrySnapshot.IsSafeEntry)
+                    .Where(entry => !otherPrograms.Any(other =>
+                        string.Equals(entry.Hive, other.RegistryHive, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(entry.Path, other.RegistrySubkey, StringComparison.OrdinalIgnoreCase)))
                     .OrderBy(entry => entry.Path, StringComparer.OrdinalIgnoreCase)
                     .ToList();
             }
@@ -111,99 +140,88 @@ namespace UninstallerTool.Core
         private static bool CollectFromRoot(
             string location,
             string targetName,
+            string rawTargetName,
             string targetPublisher,
             List<string> found,
             Func<bool> shouldStop)
         {
-            string[] directories;
             try
             {
-                directories = Directory.GetDirectories(location);
+                foreach (var directory in Directory.EnumerateDirectories(location))
+                {
+                    if (shouldStop())
+                    {
+                        return true;
+                    }
+
+                    if (Safety.IsReparsePoint(directory))
+                    {
+                        continue;
+                    }
+
+                    var rawEntryName = Path.GetFileName(directory);
+                    var entryName = Formatting.NormalizeName(rawEntryName);
+                    if (entryName == targetName)
+                    {
+                        found.Add(directory);
+                        continue;
+                    }
+
+                    if (targetPublisher.Length > 0 && entryName == targetPublisher)
+                    {
+                        try
+                        {
+                            foreach (var child in Directory.EnumerateDirectories(directory))
+                            {
+                                if (shouldStop())
+                                {
+                                    return true;
+                                }
+
+                                if (!Safety.IsReparsePoint(child) &&
+                                    Formatting.NormalizeName(Path.GetFileName(child)) == targetName)
+                                {
+                                    found.Add(child);
+                                }
+                            }
+                        }
+                        catch (IOException)
+                        {
+                        }
+                        catch (UnauthorizedAccessException)
+                        {
+                        }
+
+                        continue;
+                    }
+
+                    if (VersionedMatch(rawEntryName, rawTargetName))
+                    {
+                        found.Add(directory);
+                    }
+                }
             }
             catch (IOException)
             {
-                return false;
             }
             catch (UnauthorizedAccessException)
             {
-                return false;
-            }
-
-            foreach (var directory in directories)
-            {
-                if (shouldStop())
-                {
-                    return true;
-                }
-
-                if (Safety.IsReparsePoint(directory))
-                {
-                    continue;
-                }
-
-                var entryName = Formatting.NormalizeName(Path.GetFileName(directory));
-                if (entryName == targetName)
-                {
-                    found.Add(directory);
-                    continue;
-                }
-
-                if (targetPublisher.Length > 0 && entryName == targetPublisher)
-                {
-                    string[] children;
-                    try
-                    {
-                        children = Directory.GetDirectories(directory);
-                    }
-                    catch (IOException)
-                    {
-                        continue;
-                    }
-                    catch (UnauthorizedAccessException)
-                    {
-                        continue;
-                    }
-
-                    foreach (var child in children)
-                    {
-                        if (shouldStop())
-                        {
-                            return true;
-                        }
-
-                        if (!Safety.IsReparsePoint(child) &&
-                            Formatting.NormalizeName(Path.GetFileName(child)) == targetName)
-                        {
-                            found.Add(child);
-                        }
-                    }
-
-                    continue;
-                }
-
-                if (VersionedMatch(entryName, targetName))
-                {
-                    found.Add(directory);
-                }
             }
 
             return false;
         }
 
-        private static bool VersionedMatch(string entryName, string target)
+        private static bool VersionedMatch(string entryName, string targetName)
         {
-            if (target.Length < 4 || !entryName.StartsWith(target, StringComparison.Ordinal))
+            var candidate = (entryName ?? string.Empty).Trim();
+            var target = (targetName ?? string.Empty).Trim();
+            if (candidate.Length <= target.Length || target.Length < 3 ||
+                !candidate.StartsWith(target, StringComparison.OrdinalIgnoreCase))
             {
                 return false;
             }
 
-            var remainder = entryName.Substring(target.Length);
-            if (remainder.Length == 0 || remainder.Length > 24)
-            {
-                return false;
-            }
-
-            return remainder.Any(char.IsDigit);
+            return VersionSuffix.IsMatch(candidate.Substring(target.Length));
         }
     }
 }

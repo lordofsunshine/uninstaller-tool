@@ -1,5 +1,6 @@
 using System;
 using System.ComponentModel;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -68,24 +69,9 @@ namespace UninstallerTool.Views.Dialogs
             if (result.Files.Count > 0)
             {
                 FileList.Visibility = Visibility.Visible;
-                foreach (var file in result.Files)
-                {
-                    FileList.Items.Add(new TextBlock
-                    {
-                        Text = file.Path + "   \u00b7   " + Formatting.FormatSize(file.Size),
-                        TextTrimming = TextTrimming.CharacterEllipsis,
-                        ToolTip = file.Path
-                    });
-                }
-
-                if (result.Truncated)
-                {
-                    FileList.Items.Add(new TextBlock
-                    {
-                        Text = "\u2026 showing the " + PreviewLimit + " largest files of " + result.TotalCount,
-                        Foreground = (System.Windows.Media.Brush)FindResource("TextTertiaryBrush")
-                    });
-                }
+                FileList.ItemsSource = result.Files
+                    .Select(file => file.Path + "   ·   " + Formatting.FormatSize(file.Size))
+                    .ToList();
             }
             else
             {
@@ -93,7 +79,8 @@ namespace UninstallerTool.Views.Dialogs
                 LoadingLabel.Visibility = Visibility.Visible;
             }
 
-            CountLabel.Text = "Files found: " + result.TotalCount;
+            CountLabel.Text = "Files found: " + result.TotalCount +
+                              (result.Truncated ? " · showing the " + PreviewLimit + " largest files" : string.Empty);
             SizeLabel.Text = "Total size: " + Formatting.FormatSize(result.TotalSize);
 
             if (result.Cancelled)

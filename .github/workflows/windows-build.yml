@@ -1,0 +1,39 @@
+name: Windows build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - project: win10-11
+            framework: net48
+          - project: win7-8
+            framework: net461
+          - project: winxp-vista
+            framework: net40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Build application
+        run: dotnet build "${{ matrix.project }}/src/UninstallerTool/UninstallerTool.csproj" -c Release
+        working-directory: C-Sharp
+      - name: Build tests
+        run: dotnet build "${{ matrix.project }}/tests/UninstallerTool.Tests/UninstallerTool.Tests.csproj" -c Release
+        working-directory: C-Sharp
+
+      - name: Run functional tests
+        shell: pwsh
+        run: |
+          $testExe = "${{ matrix.project }}/tests/UninstallerTool.Tests/bin/Release/${{ matrix.framework }}/UninstallerTool.Tests.exe"
+          if (-not (Test-Path -LiteralPath $testExe)) { throw "Test executable was not produced: $testExe" }
+          & $testExe
+          if ($LASTEXITCODE -ne 0) { throw "Functional tests failed." }
+        working-directory: C-Sharp

@@ -47,7 +47,8 @@ namespace UninstallerTool.Core
                 return null;
             }
 
-            if (entry.Modified != FileSystemService.DirectoryStamp(key))
+            var currentStamp = FileSystemService.DirectoryStamp(key);
+            if (currentStamp == 0 || entry.Modified == 0 || entry.Modified != currentStamp)
             {
                 return null;
             }
@@ -63,10 +64,16 @@ namespace UninstallerTool.Core
                 return;
             }
 
+            var stamp = FileSystemService.DirectoryStamp(key);
+            if (stamp == 0)
+            {
+                return;
+            }
+
             _entries[key] = new SizeCacheEntry
             {
                 Path = key,
-                Modified = FileSystemService.DirectoryStamp(key),
+                Modified = stamp,
                 Size = Math.Max(0, size)
             };
             _dirty = true;
@@ -79,32 +86,26 @@ namespace UninstallerTool.Core
                 return;
             }
 
-            var temporary = AppPaths.SizeCacheFile + ".tmp";
             try
             {
-                using (var stream = File.Create(temporary))
+                AtomicFile.Write(AppPaths.SizeCacheFile, stream =>
                 {
                     var serializer = new DataContractJsonSerializer(typeof(SizeCacheDto));
                     serializer.WriteObject(stream, new SizeCacheDto { Entries = _entries.Values.ToArray() });
-                }
-
-                if (File.Exists(AppPaths.SizeCacheFile))
-                {
-                    File.Delete(AppPaths.SizeCacheFile);
-                }
-
-                File.Move(temporary, AppPaths.SizeCacheFile);
+                });
                 _dirty = false;
             }
             catch (IOException exception)
             {
                 Log.Warn("Could not save the folder size cache: " + exception.Message);
-                TryDelete(temporary);
             }
             catch (UnauthorizedAccessException exception)
             {
                 Log.Warn("Could not save the folder size cache: " + exception.Message);
-                TryDelete(temporary);
+            }
+            catch (System.Runtime.Serialization.SerializationException exception)
+            {
+                Log.Warn("Could not save the folder size cache: " + exception.Message);
             }
         }
 
@@ -123,6 +124,11 @@ namespace UninstallerTool.Core
             }
 
             var size = FileSystemService.MeasureDirectorySize(directory, cancelled);
+            if (cancelled != null && cancelled())
+            {
+                return 0;
+            }
+
             Put(directory, size);
             return size;
         }
@@ -150,12 +156,14 @@ namespace UninstallerTool.Core
 
                 foreach (var entry in payload.Entries)
                 {
-                    if (string.IsNullOrWhiteSpace(entry.Path))
+                    var normalized = Safety.NormalizePath(entry.Path);
+                    if (normalized.Length == 0 || entry.Modified <= 0 || entry.Size < 0)
                     {
                         continue;
                     }
 
-                    _entries[entry.Path] = entry;
+                    entry.Path = normalized;
+                    _entries[normalized] = entry;
                 }
             }
             catch (IOException)
