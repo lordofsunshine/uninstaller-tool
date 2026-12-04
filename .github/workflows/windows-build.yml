@@ -23,6 +23,13 @@ jobs:
         with:
           dotnet-version: 10.0.x
       - uses: microsoft/setup-msbuild@v2
+      - name: Pin the SDK used by the legacy projects
+        shell: pwsh
+        run: |
+          $installed = (dotnet --list-sdks | Where-Object { $_ -like '10.0.*' } | Select-Object -First 1).Split(' ')[0]
+          if (-not $installed) { throw ".NET SDK 10 was not installed." }
+          $content = "{ `"sdk`": { `"version`": `"$installed`", `"rollForward`": `"latestFeature`" } }"
+          Set-Content -LiteralPath global.json -Value $content -Encoding utf8NoBOM
       - name: Build application
         run: msbuild "${{ matrix.project }}/src/UninstallerTool/UninstallerTool.csproj" /restore /p:Configuration=Release /nologo /v:m
         working-directory: C-Sharp
