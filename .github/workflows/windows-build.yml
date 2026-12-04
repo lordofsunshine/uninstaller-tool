@@ -31,7 +31,7 @@ jobs:
             $path = Join-Path $root $name
             if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
           }
-          Get-ChildItem -LiteralPath $root -Directory -Filter "microsoft.bcl*" | Select-Object -ExpandProperty Name
+          Write-Host "legacy package cache cleared"
       - name: Build application
         run: msbuild "${{ matrix.project }}/src/UninstallerTool/UninstallerTool.csproj" /restore /p:Configuration=Release /nologo /v:m
         working-directory: C-Sharp
