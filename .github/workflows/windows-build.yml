@@ -23,6 +23,15 @@ jobs:
         with:
           dotnet-version: 10.0.x
       - uses: microsoft/setup-msbuild@v2
+      - name: Reset the legacy package cache
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:USERPROFILE ".nuget\\packages"
+          foreach ($name in @("microsoft.bcl", "microsoft.bcl.async")) {
+            $path = Join-Path $root $name
+            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+          }
+          Get-ChildItem -LiteralPath $root -Directory -Filter "microsoft.bcl*" | Select-Object -ExpandProperty Name
       - name: Build application
         run: msbuild "${{ matrix.project }}/src/UninstallerTool/UninstallerTool.csproj" /restore /p:Configuration=Release /nologo /v:m
         working-directory: C-Sharp
