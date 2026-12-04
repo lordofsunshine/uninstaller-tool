@@ -258,8 +258,12 @@ namespace UninstallerTool.Core
                 .Select(NormalizePath)
                 .Where(item => item.Length > 0)
                 .ToArray();
-            if (!normalizedRoots.Any(root => IsWithin(candidate, root) &&
-                                             !string.Equals(candidate, root, StringComparison.OrdinalIgnoreCase)))
+            if (normalizedRoots.Any(root => string.Equals(candidate, root, StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+
+            if (!normalizedRoots.Any(root => IsWithin(candidate, root)))
             {
                 return false;
             }

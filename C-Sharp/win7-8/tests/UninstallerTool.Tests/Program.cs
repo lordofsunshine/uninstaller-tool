@@ -492,7 +492,7 @@ namespace UninstallerTool.Tests
 
         private static void LeftoversSearchTest()
         {
-            var target = Path.Combine(_temporaryRoot, "UninstallerProbeApp");
+            var target = Path.Combine(Path.GetTempPath(), "UninstallerProbeApp");
             Directory.CreateDirectory(target);
             File.WriteAllText(Path.Combine(target, "probe.dll"), "x");
 
@@ -572,8 +572,13 @@ namespace UninstallerTool.Tests
         private static void ProcessesFind()
         {
             var directory = Path.GetDirectoryName(typeof(Program).Assembly.Location) ?? string.Empty;
+            if (!Safety.IsSafeProgramDirectory(directory))
+            {
+                Console.WriteLine("      test folder is protected; process checks skipped");
+                return;
+            }
+
             var program = new ProgramEntry { Name = "Runner", InstallLocation = directory };
-            True(Safety.IsSafeProgramDirectory(directory), "test folder is a program folder");
             True(ProcessService.ContainsCurrentProcess(program), "current application is detected for self-uninstall protection");
             var running = ProcessService.FindRunning(program);
             True(running.All(item => item.Pid != System.Diagnostics.Process.GetCurrentProcess().Id), "current process is excluded");

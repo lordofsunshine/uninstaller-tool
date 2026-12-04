@@ -157,7 +157,7 @@ namespace UninstallerTool.Core
                 foreach (var entry in payload.Entries)
                 {
                     var normalized = Safety.NormalizePath(entry.Path);
-                    if (normalized.Length == 0 || entry.Modified <= 0 || entry.Size < 0)
+                    if (normalized.Length == 0 || entry.Modified == 0 || entry.Size < 0)
                     {
                         continue;
                     }
