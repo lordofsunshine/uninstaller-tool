@@ -23,10 +23,10 @@ jobs:
         with:
           dotnet-version: 10.0.x
       - name: Build application
-        run: dotnet build "${{ matrix.project }}/src/UninstallerTool/UninstallerTool.csproj" -c Release
+        run: msbuild "${{ matrix.project }}/src/UninstallerTool/UninstallerTool.csproj" /restore /p:Configuration=Release /nologo /v:m
         working-directory: C-Sharp
       - name: Build tests
-        run: dotnet build "${{ matrix.project }}/tests/UninstallerTool.Tests/UninstallerTool.Tests.csproj" -c Release
+        run: msbuild "${{ matrix.project }}/tests/UninstallerTool.Tests/UninstallerTool.Tests.csproj" /restore /p:Configuration=Release /nologo /v:m
         working-directory: C-Sharp
 
       - name: Run functional tests
